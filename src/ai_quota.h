@@ -1,6 +1,6 @@
 #pragma once
 #include <appmodel.h>
-#include <wincrypt.h>
+#include "agy_signature.h"
 #include <filesystem>
 #pragma comment(lib,"crypt32.lib")
 #include <roapi.h>
@@ -37,11 +37,11 @@ inline bool File(const wstring& path) {
     auto attr=GetFileAttributesW(path.c_str());
     return attr!=INVALID_FILE_ATTRIBUTES && !(attr&FILE_ATTRIBUTE_DIRECTORY);
 }
-inline wstring PortableGoogle() {
+inline wstring LocalGoogle() {
     wchar_t path[32768]{};
     DWORD n=GetModuleFileNameW(nullptr,path,32768);
     if(!n || n>=32768) return {};
-    return (std::filesystem::path(path).parent_path()/L"tools"/L"agy.exe").wstring();
+    return (std::filesystem::path(path).parent_path()/L"agy.exe").wstring();
 }
 // Only use the exact verified Google binary shipped in the portable folder.
 inline bool VerifiedGoogle(const wstring& file) {
@@ -72,11 +72,18 @@ inline bool VerifiedGoogle(const wstring& file) {
     CloseHandle(h);
     return valid;
 }
+inline bool TrustedGoogle(const wstring& path) {
+    return File(path) && (VerifiedGoogle(path) || agysetup::SignedByGoogle(path));
+}
 inline wstring Executable(int i) {
     wchar_t path[32768]{};
     if(i) {
-        auto portable=PortableGoogle();
-        if(File(portable) && VerifiedGoogle(portable)) return portable;
+        auto local=LocalGoogle();
+        if(TrustedGoogle(local)) return local;
+        if(!local.empty()) {
+            auto legacy=(std::filesystem::path(local).parent_path()/L"tools"/L"agy.exe").wstring();
+            if(TrustedGoogle(legacy)) return legacy;
+        }
         DWORD n=ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\agy\\bin\\agy.exe",path,32768);
         if(n && n<=32768 && File(path)) return path;
     } else {
@@ -110,7 +117,9 @@ inline wstring Executable(int i) {
     if(!length || length>=32768) return {};
     wchar_t result[32768];
     DWORD n=SearchPathW(path,i?L"agy.exe":L"codex.exe",nullptr,32768,result,nullptr);
-    return n && n<32768 ? wstring(result):wstring();
+    if(!n || n>=32768) return {};
+    if(i && _wcsicmp(result,LocalGoogle().c_str())==0 && !TrustedGoogle(result)) return {};
+    return result;
 }
 struct Handle {
     HANDLE h=nullptr;

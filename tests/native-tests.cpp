@@ -426,7 +426,9 @@ int wmain() {
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     std::wstring release=L"https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.5/windows-x64/cli_windows_x64.exe";
     std::wstring digest(128,L'a');
-    bool installOk=agysetup::ValidRelease(release,digest) && !agysetup::ValidRelease(release,L"bad") &&
+    auto localCli=std::filesystem::path(quota::LocalGoogle());
+    bool installOk=localCli.filename()==L"agy.exe" && localCli.parent_path()==std::filesystem::path(ExePath()).parent_path() &&
+        agysetup::WritableFolder(localCli.parent_path()) && !quota::TrustedGoogle(ExePath()) && agysetup::ValidRelease(release,digest) && !agysetup::ValidRelease(release,L"bad") &&
         !agysetup::ValidRelease(L"http://storage.googleapis.com/test",digest) &&
         !agysetup::ValidRelease(L"https://example.com/antigravity-public/antigravity-cli/1/windows-x64/cli_windows_x64.exe",digest);
     std::wcout << L"Google installer release validation: " << (installOk?L"PASS":L"FAIL") << std::endl;

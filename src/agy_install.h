@@ -1,9 +1,7 @@
 #pragma once
 #include <winhttp.h>
-#include <wintrust.h>
-#include <softpub.h>
+#include "agy_signature.h"
 #pragma comment(lib,"winhttp.lib")
-#pragma comment(lib,"wintrust.lib")
 
 namespace agysetup {
 using std::wstring;
@@ -20,32 +18,6 @@ inline void Progress(DWORD mb) {
     DWORD n=0;
     auto line=std::to_string(mb)+"\n";
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),line.data(),(DWORD)line.size(),&n,nullptr);
-}
-inline bool SignedByGoogle(const wstring& file) {
-    WINTRUST_FILE_INFO info{sizeof(info)};
-    info.pcwszFilePath=file.c_str();
-    WINTRUST_DATA trust{sizeof(trust)};
-    trust.dwUIChoice=WTD_UI_NONE;
-    trust.fdwRevocationChecks=WTD_REVOKE_NONE;
-    trust.dwUnionChoice=WTD_CHOICE_FILE;
-    trust.pFile=&info;
-    trust.dwStateAction=WTD_STATEACTION_VERIFY;
-    trust.dwProvFlags=WTD_CACHE_ONLY_URL_RETRIEVAL;
-    GUID action=WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    bool valid=false;
-    if(WinVerifyTrust(nullptr,&action,&trust)==ERROR_SUCCESS) {
-        auto provider=WTHelperProvDataFromStateData(trust.hWVTStateData);
-        auto signer=provider?WTHelperGetProvSignerFromChain(provider,0,FALSE,0):nullptr;
-        if(signer && signer->csCertChain && signer->pasCertChain[0].pCert) {
-            wchar_t name[256]{};
-            CertGetNameStringW(signer->pasCertChain[0].pCert,CERT_NAME_ATTR_TYPE,0,
-                (void*)szOID_ORGANIZATION_NAME,name,256);
-            valid=wcscmp(name,L"Google LLC")==0;
-        }
-    }
-    trust.dwStateAction=WTD_STATEACTION_CLOSE;
-    WinVerifyTrust(nullptr,&action,&trust);
-    return valid;
 }
 inline bool Digest(HANDLE file,DWORD length,const wstring& expected) {
     if(!length) return false;
@@ -194,8 +166,19 @@ inline bool GitHub(const std::filesystem::path& folder,const wstring& target) {
     DeleteFileW(part.c_str());
     return quota::File(target);
 }
+inline bool WritableFolder(const std::filesystem::path& folder) {
+    auto probe=folder/(L".tinylaunch-write-"+std::to_wstring(GetCurrentProcessId())+L".tmp");
+    FileHandle file{CreateFileW(probe.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,
+        FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr)};
+    return file.h!=INVALID_HANDLE_VALUE;
+}
 inline int Install() {
-    auto target=quota::Expand(L"%LOCALAPPDATA%\\agy\\bin\\agy.exe");
+    auto target=quota::LocalGoogle();
+    if(!target.empty() && quota::TrustedGoogle(target)) return 0;
+    // Leave any unrecognized file alone. The user directory also supports read-only app folders.
+    if(target.empty() || GetFileAttributesW(target.c_str())!=INVALID_FILE_ATTRIBUTES ||
+       !WritableFolder(std::filesystem::path(target).parent_path()))
+        target=quota::Expand(L"%LOCALAPPDATA%\\agy\\bin\\agy.exe");
     if(target.empty() || !std::filesystem::path(target).is_absolute()) return 12;
     if(quota::File(target)) return 0;
     auto folder=std::filesystem::path(target).parent_path();
