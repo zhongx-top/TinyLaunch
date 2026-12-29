@@ -1,0 +1,8 @@
+/build/
+/dist/
+*.obj
+*.pdb
+*.zip
+*.part
+/config.ini
+/tools/agy.exe
