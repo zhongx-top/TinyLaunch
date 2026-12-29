@@ -142,6 +142,58 @@ inline int Download(HINTERNET session,const wstring& url,const wstring& hash,con
     Progress(9999);
     return Digest(out.h,pos,hash)?0:13;
 }
+// A private GitHub release is available only through the machine's authenticated gh.
+// gh handles authentication directly. Never embed a token or send one to the Google mirror.
+inline wstring GitHubCLI() {
+    for(auto pat:{L"%ProgramFiles%\\GitHub CLI\\gh.exe",L"%LOCALAPPDATA%\\Programs\\GitHub CLI\\gh.exe"}) {
+        auto file=quota::Expand(pat);
+        if(quota::File(file)) return file;
+    }
+    auto paths=quota::Expand(L"%PATH%");
+    wchar_t file[32768]{};
+    DWORD n=SearchPathW(paths.c_str(),L"gh.exe",nullptr,32768,file,nullptr);
+    return n && n<32768?file:L"";
+}
+inline bool GitHub(const std::filesystem::path& folder,const wstring& target) {
+    auto gh=GitHubCLI();
+    if(gh.empty()) return false;
+    Progress(9998);
+    auto part=(folder/L"tinylaunch-gh-1.6.5.part").wstring();
+    if(quota::File(part) && !DeleteFileW(part.c_str())) return false;
+    wstring cmd=L"\""+gh+L"\" release download agy-v1.6.5 --repo github.com/zhongx-top/TinyLaunch"
+        L" --pattern agy.exe --output tinylaunch-gh-1.6.5.part";
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if(!CreateProcessW(gh.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,folder.c_str(),&si,&pi))
+        return false;
+    FileHandle process{pi.hProcess},thread{pi.hThread};
+    DWORD code=1,lastBytes=0;
+    int lastProgress=0;
+    for(int tick=0;tick<1800;++tick) {
+        DWORD state=WaitForSingleObject(process.h,1000);
+        if(state==WAIT_OBJECT_0) { GetExitCodeProcess(process.h,&code); break; }
+        if(state!=WAIT_TIMEOUT) break;
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        if(GetFileAttributesExW(part.c_str(),GetFileExInfoStandard,&info) && info.nFileSizeLow>lastBytes) {
+            lastBytes=info.nFileSizeLow;
+            lastProgress=tick;
+            Progress(lastBytes>>20);
+        }
+        // Avoid holding the official fallback behind an unreachable or very slow mirror.
+        if(tick-lastProgress>=60 || (tick>=44 && lastBytes<1024*1024)) break;
+    }
+    if(WaitForSingleObject(process.h,0)!=WAIT_OBJECT_0) {
+        TerminateProcess(process.h,1);
+        WaitForSingleObject(process.h,2000);
+    }
+    if(code==0) {
+        Progress(9999);
+        if(quota::VerifiedGoogle(part) && SignedByGoogle(part) &&
+            MoveFileExW(part.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH)) return true;
+    }
+    DeleteFileW(part.c_str());
+    return quota::File(target);
+}
 inline int Install() {
     auto target=quota::Expand(L"%LOCALAPPDATA%\\agy\\bin\\agy.exe");
     if(target.empty() || !std::filesystem::path(target).is_absolute()) return 12;
@@ -150,6 +202,8 @@ inline int Install() {
     std::error_code ec;
     std::filesystem::create_directories(folder,ec);
     if(ec) return 12;
+    if(GitHub(folder,target)) return 0;
+    Progress(9997);
     Internet session{WinHttpOpen(L"TinyLaunch/1.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0)};
     if(!session.h) return 10;
     WinHttpSetTimeouts(session.h,12000,12000,20000,30000);

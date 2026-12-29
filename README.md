@@ -39,7 +39,7 @@
 
 齿轮设置中可分别开关 Codex (CX) 和 Antigravity (AG)，每项独立选择周额度（默认）或 5 小时额度。选择后立即保存并更新，账号未提供所选周期时显示 --。两项默认开启，每 60 秒后台查询，可选 30、60、300 秒。保存并刷新会立即重新查询。系统指标开关独立。反重力图标仅显示所选周期的 Gemini 剩余百分比，缺少数据时显示 --。打开 AI 额度明细查看各组明细与本地重置时间。绿色表示超过 30%，黄色为 10%–30%，红色低于 10%。-- 表示暂无数据，* 表示上次结果。
 
-跨电脑时只需复制 TinyLaunch.exe。反重力监控默认开启，找不到 agy.exe 时从 Google 官方发布清单后台下载 Windows x64 CLI，核对 SHA-512 和 Google LLC 数字签名后安装到 %LOCALAPPDATA%\agy\bin\agy.exe。无需管理员权限，不修改系统 PATH，不覆盖已有 CLI。当前下载约 319 MiB。设置 → AI 额度明细显示进度，网络中断后会自动重试，点“保存并刷新”可立即重试。关闭反重力监控会停止下载，保留部分文件供下次续传。旧版 tools\agy.exe 仍可复用。更新前退出轻启，保留本机 config.ini。
+跨电脑时只需复制 TinyLaunch.exe。反重力监控默认开启，找不到 agy.exe 时，优先使用本机已授权的 GitHub CLI 从 [私有 Release](https://github.com/zhongx-top/TinyLaunch/releases/tag/agy-v1.6.5) 获取 Windows x64 CLI 1.6.5，按内置 SHA-256 校验。没有 gh、无仓库权限、镜像下载失败或前 45 秒不足 1 MiB 时，自动从 Google 官方发布清单下载，校验 SHA-512。两条路径均核对 Google LLC 数字签名后安装到 %LOCALAPPDATA%\agy\bin\agy.exe。无需管理员权限，不修改系统 PATH，不覆盖已有 CLI。当前下载约 319 MiB。设置 → AI 额度明细显示进度，网络中断后会自动重试，Google 官方源支持续传，点“保存并刷新”可立即重试。关闭反重力监控会停止下载，保留 Google 官方源部分文件供下次续传。旧版 tools\agy.exe 仍可复用。更新前退出轻启，保留本机 config.ini。
 
 Codex 优先使用本机 Microsoft Store 桌面端内置程序或官方 CLI。实时查询不可用时，尝试读取本机 CODEX_HOME（默认 %USERPROFILE%\.codex）下近期会话文件末尾的额度事件，只取 24 小时以内且未到重置时间的记录。带 * 的数值是缓存，可能来自此前登录的账号。明细页会提示记录时间。已识别为未登录时不会回退到会话记录。没有可用记录时，打开 Codex 并正常使用后重试。
 

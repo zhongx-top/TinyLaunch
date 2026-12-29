@@ -199,7 +199,9 @@ inline std::string Run(int i,const wstring& file,bool status=false,bool install=
             if(end!=data.npos) {
                 auto begin=end?data.rfind('\n',end-1):data.npos;
                 auto mb=atoi(data.c_str()+(begin==data.npos?0:begin+1));
-                SetupStatus(mb==9999?L"正在校验 Google CLI 文件和数字签名…":
+                SetupStatus(mb==9998?L"正在通过 GitHub CLI 获取反重力组件…":
+                    mb==9997?L"正在连接 Google 官方下载源…":
+                    mb==9999?L"正在校验 Google CLI 文件和数字签名…":
                     L"正在下载 Google CLI，已下载 "+std::to_wstring(mb)+L" MiB");
                 data.erase(0,end+1);
             }
@@ -393,7 +395,7 @@ inline Reading Query(int i) {
             wchar_t self[32768]{};
             DWORD len=GetModuleFileNameW(nullptr,self,32768);
             if(!len || len>=32768) return {-1,L"无法定位轻启程序"};
-            SetupStatus(L"未检测到 agy.exe，正在连接 Google…");
+            SetupStatus(L"未检测到 agy.exe，正在准备自动安装…");
             if(Run(1,self,false,true)!="installed") {
                 installFailure=failure+L"\r\n约 10 分钟后重试，或点“保存并刷新”立即重试";
                 retryAfter=GetTickCount64()+600000;
