@@ -1,4 +1,5 @@
 #pragma once
+#include "wall_screens.h"
 #include <wrl/client.h>
 #include <wincodec.h>
 #include <thread>
@@ -46,6 +47,30 @@ struct Decoder {
         if(!width || !height || width>8192 || height>8192 || uint64_t(width)*height>10000000) return false;
         canvas.resize(width*height);
         return Next();
+    }
+    bool Picture(const std::wstring& path) {
+        if(!IsFolderImage(path)) return false;
+        ComPtr<IWICBitmapDecoder> source;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        ComPtr<IWICFormatConverter> converter;
+        if(!factory && FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)))) return false;
+        UINT w=0,h=0;
+        if(FAILED(factory->CreateDecoderFromFilename(path.c_str(),nullptr,GENERIC_READ,WICDecodeMetadataCacheOnDemand,&source)) ||
+           FAILED(source->GetFrame(0,&frame)) || FAILED(frame->GetSize(&w,&h)) || !w || !h ||
+           w>32768 || h>32768 || uint64_t(w)*h>200000000 || FAILED(factory->CreateFormatConverter(&converter))) return false;
+        ComPtr<IWICBitmapScaler> scaler;
+        IWICBitmapSource* input=frame.Get();
+        if(uint64_t(w)*h>10000000) {
+            double scale=std::sqrt(10000000.0/(double(w)*h));
+            w=std::max(1u,UINT(w*scale)); h=std::max(1u,UINT(h*scale));
+            if(FAILED(factory->CreateBitmapScaler(&scaler)) ||
+               FAILED(scaler->Initialize(input,w,h,WICBitmapInterpolationModeFant))) return false;
+            input=scaler.Get();
+        }
+        if(FAILED(converter->Initialize(input,GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom))) return false;
+        std::vector<DWORD> next(w*h);
+        if(FAILED(converter->CopyPixels(nullptr,w*4,w*h*4,(BYTE*)next.data()))) return false;
+        canvas.swap(next); width=w; height=h; return true;
     }
     bool Next() {
         ComPtr<IWICBitmapFrameDecode> frame;
@@ -125,13 +150,13 @@ struct Desktop {
         }
         return false;
     }
-    bool Covered() const {
+    bool Covered(HWND layer) const {
         HWND front=GetForegroundWindow();
         if(front && GetAncestor(front,GA_ROOT)==GetAncestor(parent,GA_ROOT)) return false;
         if(!front || front==parent || front==GetShellWindow() || IsIconic(front)) return false;
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(front,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))) && !GetWindowRect(front,&r)) return false;
-        RECT desk{}; GetWindowRect(parent,&desk);
+        RECT desk{}; GetWindowRect(layer,&desk);
         return r.left<=desk.left && r.top<=desk.top && r.right>=desk.right && r.bottom>=desk.bottom;
     }
 };
@@ -148,18 +173,24 @@ inline LRESULT CALLBACK Proc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     }
     return DefWindowProcW(h,msg,wp,lp);
 }
-inline HWND CreateLayer(const Desktop& desk,Decoder& decoder) {
+inline bool LayerBounds(HWND parent,const RECT& screen,RECT& area) {
+    if(IsRectEmpty(&screen)) return GetClientRect(parent,&area) && !IsRectEmpty(&area);
+    area=screen;
+    MapWindowPoints(HWND_DESKTOP,parent,(POINT*)&area,2);
+    return !IsRectEmpty(&area);
+}
+inline HWND CreateLayer(const Desktop& desk,Decoder& decoder,RECT screen={}) {
     WNDCLASSW wc{};
     wc.hInstance=GetModuleHandleW(nullptr); wc.lpszClassName=L"TinyLaunchGifLayer"; wc.lpfnWndProc=Proc;
     if(!RegisterClassW(&wc) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) return nullptr;
     RECT bounds{};
-    if(!GetClientRect(desk.parent,&bounds) || IsRectEmpty(&bounds)) return nullptr;
+    if(!LayerBounds(desk.parent,screen,bounds)) return nullptr;
     DWORD ex=WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|(desk.below?WS_EX_LAYERED:0);
-    HWND h=CreateWindowExW(ex,wc.lpszClassName,L"",WS_CHILD,0,0,bounds.right,bounds.bottom,
+    HWND h=CreateWindowExW(ex,wc.lpszClassName,L"",WS_CHILD,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,
         desk.parent,nullptr,wc.hInstance,&decoder);
     if(!h) return nullptr;
     if((desk.below && !SetLayeredWindowAttributes(h,0,255,LWA_ALPHA)) ||
-       !SetWindowPos(h,desk.below,0,0,bounds.right,bounds.bottom,SWP_NOACTIVATE|SWP_SHOWWINDOW)) {
+       !SetWindowPos(h,desk.below,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)) {
         DestroyWindow(h); return nullptr;
     }
     return h;
@@ -167,41 +198,74 @@ inline HWND CreateLayer(const Desktop& desk,Decoder& decoder) {
 struct Session {
     HWND owner;
     UINT_PTR token;
-    std::wstring path;
+    Choice choice;
+    RECT screen;
     HANDLE cancel=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     ~Session() { if(cancel) CloseHandle(cancel); }
     bool Play(Desktop desk={}) {
         Decoder decoder;
-        if(!decoder.Open(path) || WaitForSingleObject(cancel,0)!=WAIT_TIMEOUT) return false;
+        std::vector<std::wstring> paths;
+        size_t next=0;
+        std::wstring current;
+        std::mt19937 random((unsigned)(Now()+token));
+        auto advance=[&]() {
+            if(next>=paths.size()) {
+                paths=Pictures(choice.path); next=0;
+                if(choice.shuffle && paths.size()>1) {
+                    std::shuffle(paths.begin(),paths.end(),random);
+                    if(paths.front()==current) std::swap(paths.front(),paths.back());
+                }
+            }
+            while(next<paths.size() && WaitForSingleObject(cancel,0)==WAIT_TIMEOUT) {
+                const auto& path=paths[next++];
+                if(decoder.Picture(path)) { current=path; return true; }
+            }
+            return false;
+        };
+        bool gif=choice.mode==Mode::Gif,folder=choice.mode==Mode::Folder;
+        if(!(gif?decoder.Open(choice.path):folder?advance():decoder.Picture(choice.path)) ||
+           WaitForSingleObject(cancel,0)!=WAIT_TIMEOUT) return false;
         if(!desk.parent && !desk.Locate()) return false;
-        HWND h=CreateLayer(desk,decoder);
+        HWND h=CreateLayer(desk,decoder,screen);
         if(!h) return false;
         struct Cleanup {
             HWND window;
             ~Cleanup() { if(IsWindow(window)) DestroyWindow(window); }
         } cleanup{h};
         PostMessageW(owner,Ready,token,0);
-        ULONGLONG due=Now()+decoder.delay,check=0;
+        auto delay=[&](){ return gif?decoder.delay:UINT(choice.minutes*60000); };
+        ULONGLONG due=Now()+delay(),check=0;
         bool paused=false;
         for(;;) {
             if(WaitForSingleObject(cancel,0)!=WAIT_TIMEOUT || !IsWindow(h)) break;
             auto now=Now();
             if(now>=check) {
-                paused=desk.Covered();
-                check=now+500;
-                RECT area{},current{};
-                if(!GetClientRect(desk.parent,&area) || !GetClientRect(h,&current)) break;
-                if(!EqualRect(&area,&current) || (desk.below && GetWindow(h,GW_HWNDPREV)!=desk.below))
-                    SetWindowPos(h,desk.below,0,0,area.right,area.bottom,SWP_NOACTIVATE);
+                paused=(gif||folder) && desk.Covered(h);
+                check=now+(gif?500:1500);
+                RECT area{},actual{};
+                if(!LayerBounds(desk.parent,screen,area) || !GetWindowRect(h,&actual)) break;
+                MapWindowPoints(HWND_DESKTOP,desk.parent,(POINT*)&actual,2);
+                if(!EqualRect(&area,&actual))
+                    SetWindowPos(h,nullptr,area.left,area.top,area.right-area.left,area.bottom-area.top,SWP_NOZORDER|SWP_NOACTIVATE);
+                // Sibling monitor layers share the same icon layer. Do not reorder them on each tick.
+                if(desk.below) {
+                    HWND prev=GetWindow(h,GW_HWNDPREV);
+                    while(prev && prev!=desk.below) {
+                        wchar_t cls[64]{};
+                        GetClassNameW(prev,cls,64);
+                        if(wcscmp(cls,L"TinyLaunchGifLayer")) break;
+                        prev=GetWindow(prev,GW_HWNDPREV);
+                    }
+                    if(prev!=desk.below) SetWindowPos(h,desk.below,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+                }
             }
-            if(!paused && now>=due) {
-                if(!decoder.Next()) break;
-                InvalidateRect(h,nullptr,FALSE);
-                UpdateWindow(h);
-                due=now+decoder.delay;
+            if((gif||folder) && !paused && now>=due) {
+                if(gif && !decoder.Next()) break;
+                if(gif || advance()) { InvalidateRect(h,nullptr,FALSE); UpdateWindow(h); }
+                due=Now()+delay();
             }
             now=Now();
-            auto until=paused?check:std::min(check,due);
+            auto until=paused||(!gif&&!folder)?check:std::min(check,due);
             DWORD result=MsgWaitForMultipleObjectsEx(1,&cancel,(DWORD)(until>now?until-now:0),QS_ALLINPUT,MWMO_INPUTAVAILABLE);
             if(result==WAIT_OBJECT_0 || result==WAIT_FAILED) break;
             MSG message;
@@ -210,29 +274,58 @@ struct Session {
         return WaitForSingleObject(cancel,0)==WAIT_OBJECT_0;
     }
 };
-inline std::shared_ptr<Session> running;
+inline std::map<std::wstring,std::shared_ptr<Session>> running;
 inline UINT_PTR serial=0;
 inline std::wstring file;
 inline bool enabled=false;
 inline void Stop() {
-    if(running) { SetEvent(running->cancel); running.reset(); }
+    for(auto& [id,s]:running) SetEvent(s->cancel);
+    running.clear();
 }
-inline bool Start(HWND owner,const std::wstring& path) {
-    Stop();
+inline bool Launch(HWND owner,const std::wstring& id,const Choice& choice,RECT bounds) {
     try {
-        auto session=std::shared_ptr<Session>(new Session{owner,++serial,path});
+        auto session=std::shared_ptr<Session>(new Session{owner,++serial,choice,bounds});
         if(!session->cancel) return false;
+        running[id]=session;
         std::thread worker([session] {
+            auto old=SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
             bool ok=false;
             try { ok=SUCCEEDED(hr) && session->Play(); } catch(...) {}
             if(SUCCEEDED(hr)) CoUninitialize();
+            if(old) SetThreadDpiAwarenessContext(old);
             if(!ok) PostMessageW(session->owner,Failed,session->token,0);
         });
         worker.detach();
-        running=session;
         return true;
-    } catch(...) { return false; }
+    } catch(...) { running.erase(id); return false; }
+}
+inline bool Start(HWND owner,const std::wstring& path) {
+    Stop();
+    return Launch(owner,L"",Choice{Mode::Gif,path},{});
+}
+inline bool Apply(HWND owner,bool force=false) {
+    if(force) Stop();
+    if(!separate) {
+        if(enabled) return Start(owner,file);
+        Stop(); return true;
+    }
+    auto screens=Screens();
+    for(auto it=running.begin();it!=running.end();) {
+        auto cfg=profiles.find(it->first);
+        auto display=std::find_if(screens.begin(),screens.end(),[&](const Screen& s){return s.id==it->first;});
+        if(display==screens.end() || cfg==profiles.end() || cfg->second.mode==Mode::System ||
+           it->second->choice!=cfg->second || !EqualRect(&display->bounds,&it->second->screen)) {
+            SetEvent(it->second->cancel); it=running.erase(it);
+        } else ++it;
+    }
+    bool ok=true;
+    for(auto& s:screens) {
+        auto cfg=profiles.find(s.id);
+        if(cfg!=profiles.end() && cfg->second.mode!=Mode::System && !running.count(s.id))
+            if(!Launch(owner,s.id,cfg->second,s.bounds)) ok=false;
+    }
+    return ok;
 }
 inline std::wstring Pick(HWND owner) {
     std::vector<wchar_t> path(32768);

@@ -183,6 +183,18 @@ void EnsureGroups() {
     activeGroup=std::clamp(activeGroup,0,(int)groups.size()-1);
 }
 void Load() {
+    gifwall::separate=GetPrivateProfileIntW(L"General",L"SeparateWallpapers",0,configPath.c_str())!=0;
+    gifwall::profiles.clear();
+    auto countScreens=std::min(128u,GetPrivateProfileIntW(L"General",L"WallpaperCount",0,configPath.c_str()));
+    for(UINT i=0;i<countScreens;++i) {
+        auto section=L"Wallpaper"+std::to_wstring(i);
+        auto id=Read(section.c_str(),L"Device");
+        auto integer=[&](const wchar_t* k,int d){return GetPrivateProfileIntW(section.c_str(),k,d,configPath.c_str());};
+        auto mode=integer(L"Mode",0);
+        if(id.empty() || mode>3) continue;
+        gifwall::profiles[id]={(gifwall::Mode)mode,Read(section.c_str(),L"Path"),
+            gifwall::periods[gifwall::PeriodIndex(integer(L"Minutes",10))],integer(L"Shuffle",0)!=0};
+    }
     gifwall::file=Read(L"General",L"GifFile");
     gifwall::enabled=!gifwall::file.empty() && GetPrivateProfileIntW(L"General",L"GifEnabled",0,configPath.c_str())!=0;
     quota::enabled[0]=GetPrivateProfileIntW(L"General",L"CodexQuota",1,configPath.c_str())!=0;
@@ -231,6 +243,17 @@ bool Save() {
         auto quoted=L"\""+value+L"\"";
         if(!WritePrivateProfileStringW(sec,key,quoted.c_str(),temp.c_str())) ok=false;
     };
+    put(L"General",L"SeparateWallpapers",gifwall::separate?L"1":L"0");
+    put(L"General",L"WallpaperCount",std::to_wstring(gifwall::profiles.size()));
+    int screenIndex=0;
+    for(auto& [device,choice]:gifwall::profiles) {
+        auto section=L"Wallpaper"+std::to_wstring(screenIndex++);
+        put(section.c_str(),L"Device",device);
+        put(section.c_str(),L"Mode",std::to_wstring((int)choice.mode));
+        put(section.c_str(),L"Path",choice.path);
+        put(section.c_str(),L"Minutes",std::to_wstring(choice.minutes));
+        put(section.c_str(),L"Shuffle",choice.shuffle?L"1":L"0");
+    }
     put(L"General",L"GifFile",gifwall::file);
     put(L"General",L"GifEnabled",gifwall::enabled?L"1":L"0");
     put(L"General",L"Count",std::to_wstring(items.size()));
@@ -646,13 +669,17 @@ void BrowseSpaceFolder(HWND owner) {
     if(SetSpaceMapping(path)) SetWindowTextW(spacePathEdit,spaceRoot.c_str());
     else MessageBoxW(owner,L"无法保存此映射，请选择可访问的本地文件夹。",L"临时空间",MB_ICONINFORMATION);
 }
+#include "screen_wall_dialog.h"
 void UpdateGifControls() {
     if(!settings) return;
-    CheckDlgButton(settings,128,gifwall::enabled?BST_CHECKED:BST_UNCHECKED);
+    for(int id:{128,129}) EnableWindow(GetDlgItem(settings,id),!gifwall::separate);
+    CheckDlgButton(settings,128,!gifwall::separate && gifwall::enabled?BST_CHECKED:BST_UNCHECKED);
     auto name=gifwall::file.substr(gifwall::file.find_last_of(L"\\/")+1);
-    SetDlgItemTextW(settings,130,name.empty()?L"最高 30 帧/秒，前台全屏时暂停":name.c_str());
+    if(gifwall::separate) name=L"分屏模式 · "+std::to_wstring(gifwall::Screens().size())+L" 台显示器";
+    SetDlgItemTextW(settings,130,name.empty()?L"按屏幕设置壁纸":name.c_str());
 }
 void ChangeGif(HWND owner,bool enable,bool choose) {
+    if(gifwall::separate) return;
     auto path=gifwall::file;
     if(enable && (choose || path.empty())) {
         path=gifwall::Pick(owner);
@@ -719,7 +746,7 @@ LRESULT CALLBACK SettingsProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_CREATE: {
         settings=h;
         startupCheck=Control(L"BUTTON",L"开机自启",WS_TABSTOP|BS_AUTOCHECKBOX,24,22,180,30,107);
-        Control(L"BUTTON",L"桌面壁纸轮播…",WS_TABSTOP,216,22,140,30,127);
+        Control(L"BUTTON",L"系统壁纸轮播…",WS_TABSTOP,216,22,140,30,127);
         autoHideCheck=Control(L"BUTTON",L"点击其它区域自动隐藏",WS_TABSTOP|BS_AUTOCHECKBOX,24,67,330,30,109);
         for(HWND check:{startupCheck,autoHideCheck}) SetWindowTheme(check,L"",L"");
         SendMessageW(startupCheck,BM_SETCHECK,StartupEnabled()?BST_CHECKED:BST_UNCHECKED,0);
@@ -763,7 +790,8 @@ LRESULT CALLBACK SettingsProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         HWND gifCheck=Control(L"BUTTON",L"GIF 动态壁纸",WS_TABSTOP|BS_AUTOCHECKBOX,24,529,185,30,128);
         SetWindowTheme(gifCheck,L"",L"");
         Control(L"BUTTON",L"选择 GIF 并播放…",WS_TABSTOP,216,529,140,30,129);
-        Control(L"STATIC",L"",SS_ENDELLIPSIS|SS_NOPREFIX,24,566,332,24,130);
+        Control(L"STATIC",L"",SS_ENDELLIPSIS|SS_NOPREFIX,24,573,185,24,130);
+        Control(L"BUTTON",L"分屏壁纸…",WS_TABSTOP,216,568,140,30,136);
         UpdateGifControls();
         Control(L"BUTTON",L"退出程序",WS_TABSTOP,24,606,116,34,122);
         Control(L"BUTTON",L"完成",WS_TABSTOP|BS_DEFPUSHBUTTON,254,606,102,34,108);
@@ -814,8 +842,14 @@ LRESULT CALLBACK SettingsProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             if(!SavePreferences(h)) { metricsEnabled=previous; SendMessageW(metricsCheck,BM_SETCHECK,metricsEnabled?BST_CHECKED:BST_UNCHECKED,0); }
             ConfigureMetrics();
         } else if(id==125 && code==BN_CLICKED) BrowseSpaceFolder(h);
-        else if(id==127 && code==BN_CLICKED) {
-            if(slideshow::Open(h) && gifwall::enabled) ChangeGif(h,false,false);
+        else if(id==136 && code==BN_CLICKED) {
+            gifwall::ScreenDialog dlg;
+            if(DialogBoxParamW(app,MAKEINTRESOURCEW(500),h,gifwall::ScreenDialog::Proc,(LPARAM)&dlg)==IDOK) {
+                if(!gifwall::Apply(host)) MessageBoxW(h,L"部分屏幕未能启动壁纸。",L"分屏壁纸",MB_ICONWARNING);
+                UpdateGifControls();
+            }
+        } else if(id==127 && code==BN_CLICKED) {
+            if(slideshow::Open(h) && !gifwall::separate && gifwall::enabled) ChangeGif(h,false,false);
         } else if(id==128 && code==BN_CLICKED) ChangeGif(h,IsDlgButtonChecked(h,128)==BST_CHECKED,false);
         else if(id==129 && code==BN_CLICKED) ChangeGif(h,true,true);
         else if(id==108) SendMessageW(h,WM_CLOSE,0,0);
@@ -867,7 +901,7 @@ LRESULT CALLBACK SettingsProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             }
         } else {
             FillRect(draw->hDC,&draw->rcItem,darkBrush); Rounded(draw->hDC,draw->rcItem,colors.selected,8);
-            Label(draw->hDC,Text(draw->hwndItem),draw->rcItem,colors.text,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+            Label(draw->hDC,Text(draw->hwndItem),draw->rcItem,draw->itemState&ODS_DISABLED?GetSysColor(COLOR_GRAYTEXT):colors.text,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         }
         if(draw->itemState&ODS_FOCUS) { RECT focus=draw->rcItem; InflateRect(&focus,-3,-3); DrawFocusRect(draw->hDC,&focus); }
         return TRUE;
@@ -1259,7 +1293,7 @@ LRESULT CALLBACK CategoryProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_DRAWITEM: {
         auto draw=(DRAWITEMSTRUCT*)lp; FillRect(draw->hDC,&draw->rcItem,darkBrush);
         Rounded(draw->hDC,draw->rcItem,colors.selected);
-        Label(draw->hDC,Text(draw->hwndItem),draw->rcItem,colors.text,DT_CENTER|DT_VCENTER|DT_SINGLELINE); return TRUE;
+        Label(draw->hDC,Text(draw->hwndItem),draw->rcItem,draw->itemState&ODS_DISABLED?GetSysColor(COLOR_GRAYTEXT):colors.text,DT_CENTER|DT_VCENTER|DT_SINGLELINE); return TRUE;
     }
     case WM_ERASEBKGND: { RECT r; GetClientRect(h,&r); FillRect((HDC)wp,&r,darkBrush); return 1; }
     case WM_CTLCOLORSTATIC: SetTextColor((HDC)wp,colors.text); SetBkColor((HDC)wp,colors.background); return (LRESULT)darkBrush;
@@ -1819,6 +1853,18 @@ void ConfigureMetrics() {
     if(!SetTimer(host,MetricsTimer,1000,nullptr)) StopMetrics();
 }
 LRESULT CALLBACK HostProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
+    static const UINT explorerReady=RegisterWindowMessageW(L"TaskbarCreated");
+    constexpr UINT screenTimer=810;
+    if(msg==WM_DISPLAYCHANGE || (msg==WM_DEVICECHANGE && wp==7) || (explorerReady && msg==explorerReady)) {
+        SetTimer(h,screenTimer,1200,nullptr);
+        return DefWindowProcW(h,msg,wp,lp);
+    }
+    if(msg==WM_TIMER && wp==screenTimer) {
+        KillTimer(h,screenTimer);
+        if(gifwall::separate || gifwall::enabled) gifwall::Apply(h,true);
+        UpdateGifControls();
+        return 0;
+    }
     switch(msg) {
     case WM_INPUT: {
         RAWINPUT input{}; UINT bytes=sizeof(input);
@@ -1836,19 +1882,21 @@ LRESULT CALLBACK HostProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         }
         return DefWindowProcW(h,msg,wp,lp);
     }
-    case gifwall::Ready:
-        if(gifwall::running && gifwall::running->token==wp) UpdateGifControls();
-        return 0;
-    case gifwall::Failed:
-        if(gifwall::running && gifwall::running->token==wp) {
-            gifwall::Stop(); gifwall::enabled=false;
-            UpdateGifControls();
-            if(settings) {
-                SavePreferences(settings);
-                MessageBoxW(settings,L"无法播放。请选择有效的本地多帧 GIF（不超过 1000 万像素），并确认桌面资源管理器正常运行。",L"GIF 壁纸",MB_ICONWARNING);
-            }
+    case gifwall::Ready: return 0;
+    case gifwall::Failed: {
+        auto& layers=gifwall::running;
+        auto it=std::find_if(layers.begin(),layers.end(),[&](const auto& e){ return e.second->token==wp; });
+        if(it==layers.end()) return 0;
+        auto id=it->first;
+        layers.erase(it);
+        if(settings) {
+            std::wstring label=L"壁纸";
+            for(const auto& s:gifwall::Screens()) if(s.id==id) label=s.label;
+            MessageBoxW(settings,(label+L" 播放失败，请检查文件和桌面资源管理器。").c_str(),L"轻启",MB_ICONWARNING);
         }
+        UpdateGifControls();
         return 0;
+    }
     case ShowMenuMessage: { POINT p{(LONG)wp,(LONG)lp}; Popup(p); return 0; }
     case WM_TIMER:
         if(wp==AnimationTimer) { TickAnimation(); return 0; }
@@ -1920,7 +1968,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR command,int) {
     }
     RegisterHotKey(host,1,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'Q');
     ConfigureMetrics(); quota::Start();
-    if(gifwall::enabled && !gifwall::Start(host,gifwall::file)) gifwall::enabled=false;
+    gifwall::Apply(host);
     if(wcsstr(command,L"--settings")) OpenSettings();
     else if(wcsstr(command,L"--show")) { POINT p; GetCursorPos(&p); Popup(p); }
     MSG message;

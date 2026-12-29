@@ -221,6 +221,34 @@ bool TestSlideshow() {
         slideshow::HasPictures(folder) && slideshow::FolderItems(folder,&collection) &&
         SUCCEEDED(collection->GetCount(&count)) && count==1;
     valid=valid && TestSlideActions(folder,first,second);
+    gifwall::Decoder still;
+    valid=valid && still.Picture(first) && still.canvas.size()==1 && (still.canvas[0]&0xffffff)==0xff00 &&
+        gifwall::Pictures(folder).size()==2 && !still.Picture(folder+L".gif");
+    gifwall::ScreenDialog editor;
+    HWND screenUi=CreateDialogParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(500),nullptr,
+        gifwall::ScreenDialog::Proc,(LPARAM)&editor);
+    valid=valid && screenUi && !editor.screens.empty() && editor.screens.front().primary &&
+        SendDlgItemMessageW(screenUi,503,CB_GETCOUNT,0,0)==4 && !IsWindowEnabled(GetDlgItem(screenUi,506));
+    if(screenUi && !editor.screens.empty()) {
+        auto select=[&](int id,int index) {
+            SendDlgItemMessageW(screenUi,id,CB_SETCURSEL,index,0);
+            SendMessageW(screenUi,WM_COMMAND,MAKEWPARAM(id,CBN_SELCHANGE),0);
+        };
+        select(503,3); select(506,4);
+        editor.Current().path=folder;
+        valid=valid && IsWindowEnabled(GetDlgItem(screenUi,506)) && IsDlgButtonChecked(screenUi,501)==BST_CHECKED;
+        if(editor.screens.size()>1) {
+            select(502,1); select(503,2); editor.Current().path=second;
+            valid=valid && !IsWindowEnabled(GetDlgItem(screenUi,507));
+            select(502,0);
+            valid=valid && editor.Current().path==folder && editor.Current().minutes==30 &&
+                SendDlgItemMessageW(screenUi,503,CB_GETCURSEL,0,0)==3;
+        }
+        valid=valid && editor.Validate(screenUi);
+        std::wcout << L"Independent desktop wallpaper modes / live monitor count=" << editor.screens.size()
+                   << (valid?L" PASS":L" FAIL") << std::endl;
+        DestroyWindow(screenUi);
+    }
     DeleteFileW(first.c_str()); DeleteFileW(second.c_str()); RemoveDirectoryW(folder.c_str());
     // Read Windows settings and build the dialog without applying any changes.
     ComPtr<IDesktopWallpaper> desktop;
@@ -243,12 +271,20 @@ int wmain() {
     bool defaultsGif=!gifwall::enabled && gifwall::file.empty();
     gifwall::enabled=true; gifwall::file=L"D:\\高清 图.gif";
     quota::fiveHour[0]=false; quota::fiveHour[1]=true;
+    gifwall::separate=true;
+    gifwall::profiles={{L"\\\\?\\DISPLAY#A",{gifwall::Mode::Gif,gifwall::file}},
+                       {L"\\\\?\\DISPLAY#B",{gifwall::Mode::Folder,L"D:\\轮播 目录",30,true}},
+                       {L"Offline",{gifwall::Mode::Picture,L"D:\\海景.jpg"}}};
+    auto savedDisplays=gifwall::profiles;
     auto expected=items;
     if(!Save()) return 1;
     gifwall::enabled=false; gifwall::file.clear();
+    gifwall::separate=false; gifwall::profiles.clear();
     quota::fiveHour[0]=true; quota::fiveHour[1]=false;
     items.clear(); Load();
-    bool gifConfig=defaultsGif && gifwall::enabled && gifwall::file==L"D:\\高清 图.gif";
+    bool configDisplays=gifwall::separate && gifwall::profiles==savedDisplays;
+    gifwall::separate=false; gifwall::profiles.clear();
+    bool gifConfig=configDisplays && defaultsGif && gifwall::enabled && gifwall::file==L"D:\\高清 图.gif";
     gifwall::enabled=false; gifwall::file.clear();
     bool ok=gifConfig && !quota::fiveHour[0] && quota::fiveHour[1] && items.size()==expected.size() && !autoHide && backgroundTransparency==40 && themeMode==2 && !doubleClickLaunch && !metricsEnabled;
     for(size_t i=0;ok && i<items.size();++i) ok=items[i].name==expected[i].name && items[i].target==expected[i].target && items[i].args==expected[i].args && items[i].dir==expected[i].dir && items[i].group==expected[i].group && items[i].icon==expected[i].icon;

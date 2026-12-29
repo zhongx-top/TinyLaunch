@@ -31,6 +31,17 @@ inline bool TestGifWallpaper(const std::wstring& dir) {
         ok=ok && layer && GetParent(layer)==parent && GetWindow(layer,GW_HWNDPREV)==iconLayer &&
             SendMessageW(layer,WM_NCHITTEST,0,0)==HTTRANSPARENT;
         if(layer) DestroyWindow(layer);
+        RECT r1{0,0,180,180},r2{180,20,320,140};
+        MapWindowPoints(parent,HWND_DESKTOP,(POINT*)&r1,2);
+        MapWindowPoints(parent,HWND_DESKTOP,(POINT*)&r2,2);
+        HWND left=gifwall::CreateLayer({parent,iconLayer},d,r1);
+        HWND right=gifwall::CreateLayer({parent,iconLayer},d,r2);
+        RECT actual1{},actual2{};
+        ok=ok && left && right && GetWindowRect(left,&actual1) && GetWindowRect(right,&actual2) &&
+            EqualRect(&actual1,&r1) && EqualRect(&actual2,&r2);
+        if(left) DestroyWindow(left);
+        ok=ok && IsWindow(right);
+        if(right) DestroyWindow(right);
         if(parent) DestroyWindow(parent);
     }
     bool released=DeleteFileW(path.c_str())!=FALSE;
