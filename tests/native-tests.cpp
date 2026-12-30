@@ -559,6 +559,23 @@ int wmain() {
     updateOk=updateOk && !stable.valid() && !updates::Verify(stable,"MZ");
     std::wcout << L"GitHub stable version / asset / integrity: " << (updateOk?L"PASS":L"FAIL") << L"\n";
     ok=ok && updateOk;
+    // A pending automatic update must not interrupt an open settings window.
+    auto oldUpdateSetting=updates::enabled;
+    updates::enabled=true;
+    updates::job=std::make_shared<updates::Job>();
+    updates::job->check.bytes="mock";
+    updates::job->done=true;
+    HWND updateOwner=CreateWindowW(L"STATIC",L"Update test",WS_POPUP,0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    if(!updateOwner) return 7;
+    updates::Poll(updateOwner,nullptr,true,L"",CommitSettings);
+    bool pending=updates::job!=nullptr;
+    updates::enabled=false;
+    updates::Poll(updateOwner,nullptr,true,L"",CommitSettings);
+    pending=pending && !updates::job && updates::restartTag.empty() && IsWindow(updateOwner);
+    DestroyWindow(updateOwner);
+    updates::enabled=oldUpdateSetting;
+    std::wcout<<L"Background update deferral / disable: "<<(pending?L"PASS":L"FAIL")<<L"\n";
+    ok=ok && pending;
     auto cx=quota::Codex(R"({"result":{"rateLimits":{"primary":{"usedPercent":55,"windowDurationMins":10080},"secondary":null}}})");
     auto ag=quota::Google(R"({"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.87},{"window":"5h","remaining_fraction":0.18}]},{"name":"Claude","buckets":[{"window":"weekly","remaining_fraction":0.50},{"window":"5h","remaining_fraction":0}]}]}}})");
     auto both=quota::Codex(R"({"result":{"rateLimits":{"primary":{"usedPercent":80,"windowDurationMins":300},"secondary":{"usedPercent":5,"windowDurationMins":10080}}}})");

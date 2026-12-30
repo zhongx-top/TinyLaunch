@@ -10,7 +10,7 @@ using std::wstring;
 using agysetup::Internet;
 using agysetup::FileHandle;
 using namespace winrt::Windows::Data::Json;
-inline constexpr wchar_t version[]=L"v1.1.2";
+inline constexpr wchar_t version[]=L"v1.1.3";
 inline constexpr wchar_t api[]=L"/repos/zhongx-top/TinyLaunch/releases";
 inline constexpr DWORD limit=32*1024*1024;
 inline bool enabled=true;
@@ -221,6 +221,7 @@ struct Check {
         message=L"下载失败或校验不通过，已保留当前版本。";
         if(!Download(session.h,github.h,auth,release,data)||!Verify(release,data)) return;
         bytes.swap(data);
+        message.clear();
     }
 };
 
@@ -231,25 +232,28 @@ inline bool StartExe(const wstring& path,const wstring& args,PROCESS_INFORMATION
         std::filesystem::path(path).parent_path().c_str(),&si,&pi)!=FALSE;
 }
 // Move the running image aside on the same volume. No scripts or elevated helper.
-inline bool Swap(const wstring& path,const Check& update) {
-    if(Parse(update.release.tag)<=Parse(version) || !Verify(update.release,update.bytes)) return false;
+inline bool Swap(const wstring& path,const Check& update,DWORD* error=nullptr) {
+    auto fail=[&](DWORD code) {if(error) *error=code;return false;};
+    if(Parse(update.release.tag)<=Parse(version) || !Verify(update.release,update.bytes)) return fail(ERROR_INVALID_DATA);
     auto stage=path+L".update-"+std::to_wstring(GetCurrentProcessId());
     auto backup=path+L".previous";
     {
         FileHandle file{CreateFileW(stage.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr)};
-        if(file.h==INVALID_HANDLE_VALUE) return false;
+        if(file.h==INVALID_HANDLE_VALUE) return fail(GetLastError());
         DWORD written=0;
         bool ok=WriteFile(file.h,update.bytes.data(),update.release.size,&written,nullptr) &&
             written==update.release.size && FlushFileBuffers(file.h);
+        DWORD code=ok?0:GetLastError();
         CloseHandle(file.h);file.h=nullptr;
-        if(!ok) {DeleteFileW(stage.c_str());return false;}
+        if(!ok) {DeleteFileW(stage.c_str());return fail(code?code:ERROR_WRITE_FAULT);}
     }
     if(!MoveFileExW(path.c_str(),backup.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(stage.c_str());return false;
+        DWORD code=GetLastError(); DeleteFileW(stage.c_str());return fail(code);
     }
     if(!MoveFileExW(stage.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH)) {
-        MoveFileExW(backup.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH);
-        DeleteFileW(stage.c_str());return false;
+        DWORD code=GetLastError();
+        if(!MoveFileExW(backup.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH)) code=GetLastError();
+        DeleteFileW(stage.c_str());return fail(code);
     }
     return true;
 }
@@ -270,7 +274,66 @@ inline void Acknowledge(const wchar_t* command) {
     FileHandle ready{OpenEventW(EVENT_MODIFY_STATE,FALSE,EventName(pid).c_str())};
     if(ready.h) SetEvent(ready.h);
 }
+// The old main window must go away before the new instance can start.
+// Keep the progress UI responsive on its own message loop during that handoff.
+struct Progress {
+    enum Stage { Writing,Closing,Starting,Restoring,Finished,Stop };
+    std::atomic<Stage> stage{Stop};
+    std::thread ui;
+    wstring tag;
+    Stage displayed=Stop;
+    void Refresh(HWND h) {
+        auto step=stage.load();
+        if(step==Stop) { EndDialog(h,IDOK); return; }
+        if(step==displayed) return;
+        displayed=step;
+        static constexpr const wchar_t* labels[]={
+            L"正在校验并替换程序文件…",L"正在关闭旧版本…",L"正在启动并验证新版本…",
+            L"新版启动失败，正在恢复上一版…",L"更新成功，轻启已重新启动。"};
+        SetDlgItemTextW(h,703,labels[step]);
+        if(step==Finished) {
+            auto bar=GetDlgItem(h,702);
+            SendMessageW(bar,PBM_SETMARQUEE,FALSE,0);
+            SetWindowLongPtrW(bar,GWL_STYLE,GetWindowLongPtrW(bar,GWL_STYLE)&~PBS_MARQUEE);
+            SendMessageW(bar,PBM_SETPOS,100,0);
+            SetWindowTextW(h,L"轻启 · 更新完成");
+        }
+    }
+    static INT_PTR CALLBACK Proc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
+        auto self=(Progress*)GetWindowLongPtrW(h,DWLP_USER);
+        if(msg==WM_INITDIALOG) {
+            self=(Progress*)lp;
+            SetWindowLongPtrW(h,DWLP_USER,lp);
+            SetDlgItemTextW(h,701,(wstring(L"TinyLaunch  ")+version+L"  →  "+self->tag).c_str());
+            SendDlgItemMessageW(h,702,PBM_SETMARQUEE,TRUE,35);
+            if(!SetTimer(h,1,60,nullptr)) { EndDialog(h,IDCANCEL);return TRUE; }
+            self->Refresh(h);
+            return TRUE;
+        }
+        if(self && msg==WM_TIMER && wp==1) { self->Refresh(h);return TRUE; }
+        return msg==WM_CLOSE || msg==WM_COMMAND;
+    }
+    void Start(const wstring& target) {
+        tag=target;
+        displayed=Stop;
+        stage=Writing;
+        try {
+            ui=std::thread([this]{
+                DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(700),nullptr,Proc,(LPARAM)this);
+            });
+        } catch(...) {stage=Stop;}
+    }
+    void Close(bool success=false) {
+        if(!ui.joinable()) return;
+        if(success) { stage=Finished; Sleep(1250); }
+        stage=Stop;
+        ui.join();
+    }
+    ~Progress(){ Close(); }
+};
+inline Progress progress;
 inline bool Restart(const wstring& path,const wstring& tag,bool notify=true) {
+    progress.stage=Progress::Starting;
     auto pid=GetCurrentProcessId();
     FileHandle ready{CreateEventW(nullptr,TRUE,FALSE,EventName(pid).c_str())};
     PROCESS_INFORMATION pi{};
@@ -278,18 +341,26 @@ inline bool Restart(const wstring& path,const wstring& tag,bool notify=true) {
         FileHandle process{pi.hProcess},thread{pi.hThread};
         HANDLE wait[]={pi.hProcess,ready.h};
         if(WaitForMultipleObjects(2,wait,FALSE,30000)==WAIT_OBJECT_0+1 &&
-           WaitForSingleObject(pi.hProcess,1500)==WAIT_TIMEOUT) return true;
+           WaitForSingleObject(pi.hProcess,1500)==WAIT_TIMEOUT) {
+            progress.Close(true);
+            return true;
+        }
         if(WaitForSingleObject(pi.hProcess,0)==WAIT_TIMEOUT) {
             TerminateProcess(pi.hProcess,1);
             WaitForSingleObject(pi.hProcess,5000);
         }
     }
+    progress.stage=Progress::Restoring;
     auto backup=path+L".previous";
     if(MoveFileExW(backup.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)
        && StartExe(path,L" --rollback "+tag,pi)) {
         CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+        progress.Close();
         if(notify) MessageBoxW(nullptr,L"新版启动失败，已恢复上一版。请检查发布版本号和程序。",L"轻启更新",MB_ICONWARNING);
-    } else if(notify) MessageBoxW(nullptr,L"更新未能启动。请检查程序目录和 .previous 备份。",L"轻启更新",MB_ICONERROR);
+    } else {
+        progress.Close();
+        if(notify) MessageBoxW(nullptr,L"更新未能启动。请检查程序目录和 .previous 备份。",L"轻启更新",MB_ICONERROR);
+    }
     return false;
 }
 
@@ -298,10 +369,11 @@ struct Job {
     std::atomic<bool> done=false;
 };
 inline std::shared_ptr<Job> job;
-inline bool manual=false,install=false;
+inline bool manual=false,confirming=false;
 
 inline constexpr UINT poll=832;
 inline void Begin(HWND owner,bool user) {
+    if(confirming || !restartTag.empty()) return;
     if(job) {manual|=user;return;}
     if(!user && !enabled) return;
     try {
@@ -318,44 +390,50 @@ inline void Begin(HWND owner,bool user) {
         SetTimer(owner,poll,500,nullptr);
     } catch(...) {job.reset();}
 }
-inline void Poll(HWND owner,HWND dialog,bool busy,const wstring& exe) {
-    if(!job || !job->done) return;
-    auto& result=job->check;
-    if(manual) {
-        manual=false;
+inline void Poll(HWND owner,HWND dialog,bool busy,const wstring& exe,bool (*save)(HWND)) {
+    if(!job || !job->done || confirming) return;
+    const bool interactive=manual;
+    if(interactive && ((dialog && !IsWindowEnabled(dialog)) || (!dialog && busy && GetCapture()))) return;
+    if(!interactive && busy && enabled && !job->check.bytes.empty()) {
+        SetTimer(owner,poll,2000,nullptr);
+        return;
+    }
+    // Consume the job once. A confirmation dialog runs a nested message loop.
+    KillTimer(owner,poll);
+    auto completed=std::move(job);
+    auto& result=completed->check;
+    manual=false;
+    if(interactive) {
         if(dialog) SetDlgItemTextW(dialog,138,L"检查更新");
         auto title=wstring(L"轻启 · ")+version;
         if(result.bytes.empty()) {
-            auto msg=result.message;
-            job.reset();KillTimer(owner,poll);
-            MessageBoxW(dialog?dialog:owner,msg.c_str(),title.c_str(),MB_OK|MB_ICONINFORMATION);
+            MessageBoxW(dialog?dialog:owner,result.message.c_str(),title.c_str(),MB_OK|MB_ICONINFORMATION);
             return;
         }
-        // Do not let nested modal message loops install an update.
-        KillTimer(owner,poll);
-        auto prompt=L"发现新版 "+result.release.tag+L"，已通过 SHA-256 校验。\n关闭设置和启动面板后重启轻启并安装？";
-        if(MessageBoxW(dialog?dialog:owner,prompt.c_str(),title.c_str(),MB_YESNO|MB_ICONQUESTION)!=IDYES) {
-            job.reset();install=false;return;
+        confirming=true;
+        auto prompt=L"发现新版 "+result.release.tag+L"，已下载并通过 SHA-256 校验。\n现在保存设置、安装并重启轻启？";
+        bool proceed=MessageBoxW(dialog?dialog:owner,prompt.c_str(),title.c_str(),MB_YESNO|MB_ICONQUESTION)==IDYES;
+        if(proceed && dialog) proceed=IsWindow(dialog) && save(dialog);
+        confirming=false;
+        if(!proceed) return;
+        progress.Start(result.release.tag);
+    } else if(!enabled || result.bytes.empty() || result.release.tag==failedTag) return;
+
+    // Manual confirmation authorizes closing our own UI. Only unattended
+    // updates wait for the user to dismiss the launcher and settings.
+    DWORD error=0;
+    if(!Swap(exe,result,&error)) {
+        progress.Close();
+        if(interactive) {
+            auto msg=L"更新未完成，轻启将继续运行。\nWindows 错误 "+std::to_wstring(error)+
+                L"\n请检查目录写入权限或文件占用情况。\n"+exe;
+            MessageBoxW(dialog?dialog:owner,msg.c_str(),L"轻启更新",MB_ICONWARNING);
         }
-        install=true;
-        SetTimer(owner,poll,500,nullptr);
         return;
     }
-    if(!result.bytes.empty() && (install || (enabled && result.release.tag!=failedTag))) {
-        if(busy) { SetTimer(owner,poll,2000,nullptr); return; }
-        if(Swap(exe,result)) {
-            restartTag=result.release.tag;
-            KillTimer(owner,tick);
-            KillTimer(owner,poll);
-            job.reset();
-            DestroyWindow(owner);
-            return;
-        }
-        if(install) {
-            KillTimer(owner,poll);
-            MessageBoxW(owner,L"无法替换程序，请检查安装目录写入权限。",L"轻启更新",MB_ICONWARNING);
-        }
-    }
-    job.reset();install=false;KillTimer(owner,poll);
+    restartTag=result.release.tag;
+    progress.stage=Progress::Closing;
+    KillTimer(owner,tick);
+    DestroyWindow(owner);
 }
 }

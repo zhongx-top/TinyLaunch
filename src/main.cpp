@@ -1895,7 +1895,7 @@ LRESULT CALLBACK HostProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
     }
     if(msg==WM_TIMER && wp==updates::poll) {
-        updates::Poll(h,settings,settings || panelInteraction || (panel && IsWindowVisible(panel)),ExePath());
+        updates::Poll(h,settings,settings || panelInteraction || (panel && IsWindowVisible(panel)),ExePath(),CommitSettings);
         return 0;
     }
     if(msg==WM_DISPLAYCHANGE || (msg==WM_DEVICECHANGE && wp==7) || (explorerReady && msg==explorerReady)) {

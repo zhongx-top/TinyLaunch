@@ -1,5 +1,6 @@
 #pragma code_page(65001)
 #include <windows.h>
+#include <commctrl.h>
 #include "slideshow_ids.h"
 
 IDD_SLIDESHOW DIALOGEX 0, 0, 280, 158
@@ -83,4 +84,15 @@ BEGIN
     PUSHBUTTON "仅便携运行", 604, 14, 148, 76, 22
     DEFPUSHBUTTON "安装并启动", IDOK, 151, 148, 76, 22
     PUSHBUTTON "取消", IDCANCEL, 233, 148, 57, 22
+END
+
+700 DIALOGEX 0,0,266,94
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION
+EXSTYLE WS_EX_TOPMOST
+CAPTION "轻启 · 正在更新"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "", 701, 14, 12, 238, 15
+    CONTROL "", 702, "msctls_progress32", WS_CHILD | WS_VISIBLE | PBS_MARQUEE, 14, 34, 238, 10
+    LTEXT "", 703, 14, 57, 238, 28
 END
