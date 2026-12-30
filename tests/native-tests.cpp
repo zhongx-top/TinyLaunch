@@ -149,7 +149,7 @@ LRESULT CALLBACK TestPanelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         monitorOk=monitorOk && !metricsWindow && !metricDC && !metricFont && !metricBitmap;
         if(monitorOk) InterlockedExchange(&monitorSeen,1);
         HWND compact=CreateWindowExW(0,L"TinyLaunchSettings",L"Settings test",WS_OVERLAPPED,0,0,Scale(396),Scale(704),nullptr,nullptr,app,nullptr);
-        featuresOk=featuresOk && compact && GetDlgItem(compact,107) && GetDlgItem(compact,109) && GetDlgItem(compact,120) && GetDlgItem(compact,122) &&
+        featuresOk=featuresOk && compact && GetDlgItem(compact,137) && GetDlgItem(compact,138) && GetDlgItem(compact,107) && GetDlgItem(compact,109) && GetDlgItem(compact,120) && GetDlgItem(compact,122) &&
             GetDlgItem(compact,124) && GetDlgItem(compact,125) && GetDlgItem(compact,126) && GetDlgItem(compact,127) && GetDlgItem(compact,128) && GetDlgItem(compact,129) && GetDlgItem(compact,130) && !GetDlgItem(compact,100) && SendMessageW(GetDlgItem(compact,121),CB_GETCOUNT,0,0)==3 && SendMessageW(GetDlgItem(compact,123),CB_GETCOUNT,0,0)==2;
         if(compact) {
             for(int i=0;i<2;++i) {
@@ -275,14 +275,16 @@ int wmain() {
     gifwall::profiles={{L"\\\\?\\DISPLAY#A",{gifwall::Mode::Gif,gifwall::file}},
                        {L"\\\\?\\DISPLAY#B",{gifwall::Mode::Folder,L"D:\\轮播 目录",30,true}},
                        {L"Offline",{gifwall::Mode::Picture,L"D:\\海景.jpg"}}};
+    updates::enabled=false;
     auto savedDisplays=gifwall::profiles;
     auto expected=items;
     if(!Save()) return 1;
     gifwall::enabled=false; gifwall::file.clear();
     gifwall::separate=false; gifwall::profiles.clear();
+    updates::enabled=true;
     quota::fiveHour[0]=true; quota::fiveHour[1]=false;
     items.clear(); Load();
-    bool configDisplays=gifwall::separate && gifwall::profiles==savedDisplays;
+    bool configDisplays=!updates::enabled && gifwall::separate && gifwall::profiles==savedDisplays;
     gifwall::separate=false; gifwall::profiles.clear();
     bool gifConfig=configDisplays && defaultsGif && gifwall::enabled && gifwall::file==L"D:\\高清 图.gif";
     gifwall::enabled=false; gifwall::file.clear();
@@ -469,6 +471,41 @@ int wmain() {
         !agysetup::ValidRelease(L"https://example.com/antigravity-public/antigravity-cli/1/windows-x64/cli_windows_x64.exe",digest);
     std::wcout << L"Google installer release validation: " << (installOk?L"PASS":L"FAIL") << std::endl;
     ok=ok && installOk;
+    std::vector<std::wstring> candidates={L"blocked.exe",L"backup.exe",L"last.exe"};
+    std::wstring selected;
+    int attempts=0;
+    auto response=quota::LaunchCodex(candidates,selected,[&](const auto& path,DWORD& err){
+        ++attempts;
+        if(path==L"blocked.exe") err=ERROR_ACCESS_DENIED;
+        return err?std::string{}:std::string("ok");
+    });
+    bool fallbackOk=attempts==2 && response=="ok" && selected==L"backup.exe";
+    quota::PreferCodex(candidates,L"BACKUP.EXE");
+    fallbackOk=fallbackOk && candidates.front()==selected;
+    quota::PreferCodex(candidates,L"removed.exe");
+    attempts=0;
+    quota::LaunchCodex(candidates,selected,[&](const auto&,DWORD&){++attempts;return std::string{};});
+    fallbackOk=fallbackOk && attempts==1 && selected==L"backup.exe";
+    quota::LaunchCodex(candidates,selected,[](const auto&,DWORD& err){err=ERROR_ACCESS_DENIED;return std::string{};});
+    fallbackOk=fallbackOk && selected.empty() && quota::failure.find(L"错误 5")!=std::wstring::npos &&
+        quota::failure.find(L"blocked.exe")!=std::wstring::npos && quota::failure.find(L"last.exe")!=std::wstring::npos;
+    std::wcout << L"Codex launch fallback / preference / errors: " << (fallbackOk?L"PASS":L"FAIL") << L"\n";
+    ok=ok && fallbackOk;
+
+    auto stable=updates::Latest(winrt::Windows::Data::Json::JsonArray::Parse(LR"([
+        {"draft":false,"prerelease":false,"tag_name":"agy-v8.0.0"},
+        {"draft":false,"prerelease":true,"tag_name":"v7.0.0"},
+        {"draft":true,"prerelease":false,"tag_name":"v6.0.0"},
+        {"draft":false,"prerelease":false,"tag_name":"v1.10.0","assets":[{"name":"TinyLaunch.exe","id":11,"state":"uploaded","size":2,"digest":"sha256:9b8db510ef42b8ed54a3712636fda55a4f8cfcd5493e20b74ab00cd4f3979f2d"}]},
+        {"draft":false,"prerelease":false,"tag_name":"v1.9.9","assets":[]}
+    ])"));
+    bool updateOk=stable.tag==L"v1.10.0" && stable.id==11 && updates::Verify(stable,"MZ") &&
+        !updates::Verify(stable,"MX") && !updates::Verify(stable,"MZ1") &&
+        updates::Parse(L"v1.10.0-beta")==updates::Version{} && updates::Parse(L"v2.0")==updates::Version{};
+    stable.digest[8]=L'x';
+    updateOk=updateOk && !stable.valid() && !updates::Verify(stable,"MZ");
+    std::wcout << L"GitHub stable version / asset / integrity: " << (updateOk?L"PASS":L"FAIL") << L"\n";
+    ok=ok && updateOk;
     auto cx=quota::Codex(R"({"result":{"rateLimits":{"primary":{"usedPercent":55,"windowDurationMins":10080},"secondary":null}}})");
     auto ag=quota::Google(R"({"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.87},{"window":"5h","remaining_fraction":0.18}]},{"name":"Claude","buckets":[{"window":"weekly","remaining_fraction":0.50},{"window":"5h","remaining_fraction":0}]}]}}})");
     auto both=quota::Codex(R"({"result":{"rateLimits":{"primary":{"usedPercent":80,"windowDurationMins":300},"secondary":{"usedPercent":5,"windowDurationMins":10080}}}})");

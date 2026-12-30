@@ -2,6 +2,7 @@
 #include <appmodel.h>
 #include "agy_signature.h"
 #include <filesystem>
+#include <sstream>
 #pragma comment(lib,"crypt32.lib")
 #include <roapi.h>
 #include <thread>
@@ -75,53 +76,87 @@ inline bool VerifiedGoogle(const wstring& file) {
 inline bool TrustedGoogle(const wstring& path) {
     return File(path) && (VerifiedGoogle(path) || agysetup::SignedByGoogle(path));
 }
-inline wstring Executable(int i) {
+inline wstring preferredCodex; // Protected by guard. Never persist a path across machines.
+inline void PreferCodex(std::vector<wstring>& paths,const wstring& preferred) {
+    auto it=std::find_if(paths.begin(),paths.end(),[&](const auto& p){return !_wcsicmp(p.c_str(),preferred.c_str());});
+    if(it!=paths.end()) std::rotate(paths.begin(),it,it+1);
+}
+inline std::vector<wstring> CodexPaths(bool packageOnly=false) {
+    std::vector<wstring> paths;
+    auto add=[&](const wstring& file) {
+        if(!File(file) || !std::filesystem::path(file).is_absolute()) return;
+        for(auto& p:paths) if(!_wcsicmp(p.c_str(),file.c_str())) return;
+        paths.push_back(file);
+    };
     wchar_t path[32768]{};
-    if(i) {
-        auto local=LocalGoogle();
-        if(TrustedGoogle(local)) return local;
-        if(!local.empty()) {
-            auto legacy=(std::filesystem::path(local).parent_path()/L"tools"/L"agy.exe").wstring();
-            if(TrustedGoogle(legacy)) return legacy;
-        }
-        DWORD n=ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\agy\\bin\\agy.exe",path,32768);
-        if(n && n<=32768 && File(path)) return path;
-    } else {
-        UINT32 count=0,size=0;
-        auto family=L"OpenAI.Codex_2p2nqsd0c76g0";
-        if(GetPackagesByPackageFamily(family,&count,nullptr,&size,nullptr)==ERROR_INSUFFICIENT_BUFFER) {
-            std::vector<PWSTR> names(count);
-            std::vector<wchar_t> data(size);
-            if(!GetPackagesByPackageFamily(family,&count,names.data(),&size,data.data()))
-                for(auto name:names) {
-                    UINT32 length=32768;
-                    if(name && !GetPackagePathByFullName(name,&length,path)) {
-                        auto file=wstring(path)+L"\\app\\resources\\codex.exe";
-                        if(GetFileAttributesW(file.c_str())!=INVALID_FILE_ATTRIBUTES) return file;
-                    }
+    UINT32 count=0,size=0;
+    auto family=L"OpenAI.Codex_2p2nqsd0c76g0";
+    if(GetPackagesByPackageFamily(family,&count,nullptr,&size,nullptr)==ERROR_INSUFFICIENT_BUFFER) {
+        std::vector<PWSTR> names(count);
+        std::vector<wchar_t> data(size);
+        if(!GetPackagesByPackageFamily(family,&count,names.data(),&size,data.data()))
+            for(auto name:names) {
+                UINT32 length=32768;
+                if(name && !GetPackagePathByFullName(name,&length,path)) {
+                    auto file=wstring(path)+L"\\app\\resources\\codex.exe";
+                    add(file);
                 }
+            }
+    }
+    if(packageOnly) return paths;
+    auto addCli=[&](const wstring& file) {
+        if(!File(file)) return;
+        for(const auto& p:paths) if(!_wcsicmp(p.c_str(),file.c_str())) return;
+        if(agysetup::SignedBy(file,L"OpenAI OpCo, LLC") || agysetup::SignedBy(file,L"OpenAI, LLC")) add(file);
+    };
+    for(auto pat:{L"%LOCALAPPDATA%\\Programs\\Codex\\resources\\codex.exe",L"%ProgramFiles%\\Codex\\resources\\codex.exe",
+                  L"%USERPROFILE%\\.local\\bin\\codex.exe",L"%USERPROFILE%\\.cargo\\bin\\codex.exe",
+                  L"%APPDATA%\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\codex\\codex.exe",
+                  L"%APPDATA%\\npm\\node_modules\\@openai\\codex\\vendor\\x86_64-pc-windows-msvc\\codex\\codex.exe"})
+        addCli(Expand(pat));
+    // Additional PATH entries must be absolute, local and signed by OpenAI.
+    DWORD length=GetEnvironmentVariableW(L"PATH",path,32768);
+    if(length && length<32768) {
+        std::wistringstream dirs(path);
+        for(wstring dir;std::getline(dirs,dir,L';');) {
+            if(dir.size()>=2 && dir.front()==L'"' && dir.back()==L'"') dir=dir.substr(1,dir.size()-2);
+            std::filesystem::path root(dir);
+            if(!root.is_absolute() || dir.starts_with(L"\\\\") || GetDriveTypeW(root.root_path().c_str())!=DRIVE_FIXED) continue;
+            for(const auto& rel:{L"codex.exe",L"node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\codex\\codex.exe"}) {
+                addCli((root/rel).wstring());
+            }
         }
     }
-    if(i) {
-        for(auto pat:{L"%USERPROFILE%\\.local\\bin\\agy.exe",L"%LOCALAPPDATA%\\Programs\\antigravity\\resources\\bin\\agy.exe",
-                      L"%USERPROFILE%\\.agy\\bin\\agy.exe",L"%ProgramFiles%\\Antigravity\\resources\\bin\\agy.exe"})
-            if(auto candidate=Expand(pat); File(candidate)) return candidate;
-    } else {
-        for(auto pat:{L"%LOCALAPPDATA%\\Programs\\Codex\\resources\\codex.exe",L"%ProgramFiles%\\Codex\\resources\\codex.exe",
-                      L"%USERPROFILE%\\.local\\bin\\codex.exe",L"%USERPROFILE%\\.cargo\\bin\\codex.exe",
-                      L"%APPDATA%\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\codex\\codex.exe",
-                      L"%APPDATA%\\npm\\node_modules\\@openai\\codex\\vendor\\x86_64-pc-windows-msvc\\codex\\codex.exe"})
-            if(auto candidate=Expand(pat); File(candidate)) return candidate;
+    std::lock_guard lock(guard);
+    PreferCodex(paths,preferredCodex);
+    return paths;
+}
+inline wstring Executable(int i) {
+    if(!i) {
+        auto paths=CodexPaths();
+        return paths.empty()?wstring{}:paths.front();
     }
+    wchar_t path[32768]{};
+    auto local=LocalGoogle();
+    if(TrustedGoogle(local)) return local;
+    if(!local.empty()) {
+        auto legacy=(std::filesystem::path(local).parent_path()/L"tools"/L"agy.exe").wstring();
+        if(TrustedGoogle(legacy)) return legacy;
+    }
+    DWORD n=ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\agy\\bin\\agy.exe",path,32768);
+    if(n && n<=32768 && File(path)) return path;
+    for(auto pat:{L"%USERPROFILE%\\.local\\bin\\agy.exe",L"%LOCALAPPDATA%\\Programs\\antigravity\\resources\\bin\\agy.exe",
+                  L"%USERPROFILE%\\.agy\\bin\\agy.exe",L"%ProgramFiles%\\Antigravity\\resources\\bin\\agy.exe"})
+        if(auto candidate=Expand(pat); File(candidate)) return candidate;
     DWORD length=GetEnvironmentVariableW(L"PATH",path,32768);
     if(!length || length>=32768) return {};
     wchar_t result[32768];
-    DWORD n=SearchPathW(path,i?L"agy.exe":L"codex.exe",nullptr,32768,result,nullptr);
+    n=SearchPathW(path,L"agy.exe",nullptr,32768,result,nullptr);
     if(!n || n>=32768) return {};
-    if(i && _wcsicmp(result,LocalGoogle().c_str())==0 && !TrustedGoogle(result)) return {};
+    if(_wcsicmp(result,LocalGoogle().c_str())==0 && !TrustedGoogle(result)) return {};
     return result;
 }
-struct Handle {
+ struct Handle {
     HANDLE h=nullptr;
     ~Handle(){close();}
     void close(){ if(h && h!=INVALID_HANDLE_VALUE) CloseHandle(h); h=nullptr; }
@@ -132,7 +167,8 @@ inline void SetupStatus(wstring text) {
     std::lock_guard lock(guard);
     cache[1]=Reading{-1,text};
 }
-inline std::string Run(int i,const wstring& file,bool status=false,bool install=false) {
+inline std::string Run(int i,const wstring& file,bool status=false,bool install=false,DWORD* launchError=nullptr) {
+    if(launchError) *launchError=ERROR_SUCCESS;
     failure=L"无法初始化命令行通信";
     SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
     Handle input,writer,reader,output,err,child,thread,job;
@@ -164,7 +200,9 @@ inline std::string Run(int i,const wstring& file,bool status=false,bool install=
     wchar_t cwd[MAX_PATH]{};
     GetSystemDirectoryW(cwd,MAX_PATH);
     if(!CreateProcessW(file.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED|EXTENDED_STARTUPINFO_PRESENT,nullptr,cwd,&si,&pi)) {
-        failure=L"启动失败，Windows 错误 "+std::to_wstring(GetLastError()); return {};
+        const DWORD error=GetLastError();
+        if(launchError) *launchError=error;
+        failure=L"启动失败，Windows 错误 "+std::to_wstring(error); return {};
     }
     failure=L"命令行启动后未响应";
     child.h=pi.hProcess; thread.h=pi.hThread;
@@ -395,11 +433,41 @@ inline Reading RecentCodex() {
 }
 inline ULONGLONG retryAfter=0;
 inline wstring installFailure;
+inline void RememberCodex(const wstring& file) {
+    std::lock_guard lock(guard);
+    preferredCodex=file;
+}
+template<class Launch>
+inline std::string LaunchCodex(const std::vector<wstring>& paths,wstring& exe,Launch launch) {
+    exe.clear();
+    wstring errors;
+    for(const auto& path:paths) {
+        if(cancel && WaitForSingleObject(cancel,0)!=WAIT_TIMEOUT) return {};
+        DWORD error=0;
+        auto data=launch(path,error);
+        if(!error) {
+            exe=path;
+            return data;
+        }
+        if(!errors.empty()) errors+=L"\r\n";
+        errors+=error==ERROR_ACCESS_DENIED?L"Windows 拒绝访问（错误 5）":L"启动失败，Windows 错误 "+std::to_wstring(error);
+        errors+=L"\r\n"+path;
+    }
+    failure=paths.empty()?L"未找到 Codex，请安装并登录桌面端":
+        errors+L"\r\n请检查应用执行权限，或安装官方 Codex CLI 后刷新。";
+    return {};
+}
 inline Reading Query(int i) {
-    auto exe=Executable(i);
+    wstring exe;
+    std::string data;
     if(WaitForSingleObject(cancel,0)!=WAIT_TIMEOUT) return {};
-    if(exe.empty()) {
-        if(i) {
+    if(!i) {
+        data=LaunchCodex(CodexPaths(),exe,[](const wstring& path,DWORD& error){
+            return Run(0,path,false,false,&error);
+        });
+    } else {
+        exe=Executable(1);
+        if(exe.empty()) {
             if(GetTickCount64()<retryAfter) return {-1,installFailure};
             wchar_t self[32768]{};
             DWORD len=GetModuleFileNameW(nullptr,self,32768);
@@ -413,22 +481,26 @@ inline Reading Query(int i) {
             exe=Executable(1);
             if(exe.empty()) return {-1,L"安装后未找到 agy.exe，请检查安全软件"};
             SetupStatus(L"Google CLI 已安装，正在查询 Gemini 额度…");
-        } else failure=L"未找到 Codex，请安装并登录桌面端";
+        }
     }
     if(!exe.empty()) {
         if(WaitForSingleObject(cancel,0)!=WAIT_TIMEOUT) return {};
-        auto data=Run(i,exe);
+        if(i) data=Run(i,exe);
         if(!data.empty()) {
             failure=i?L"未返回模型额度，请确认使用 Google 账号":L"账号未返回额度，请确认使用 ChatGPT 登录";
             try {
                 Reading r=i?Google(data):Codex(data);
-                if(!r.detail.empty()) return r;
+                if(!r.detail.empty()) {
+                    if(!i) RememberCodex(exe);
+                    return r;
+                }
             } catch(...) { failure=L"额度响应格式不兼容，请更新客户端"; }
         }
         auto cause=failure;
         if(WaitForSingleObject(cancel,0)!=WAIT_TIMEOUT) return {};
         if(Run(i,exe,true)=="login")
         {
+            if(!i) RememberCodex(exe);
             Reading auth{-1,i?L"请登录 Google 账号，完成后点击保存并刷新":L"请登录 ChatGPT 账号，完成后点击保存并刷新"};
             auth.loginRequired=true;
             return auth;
@@ -465,7 +537,10 @@ inline void Start() {
                     Reading next;
                     try { next=Query(i); } catch(...) {}
                     std::lock_guard lock(guard);
-                    if(next.percent<0 && next.stale && cache[i].percent>=0 && !cache[i].stale) cache[i].stale=true;
+                    if(next.percent<0 && next.stale && cache[i].percent>=0 && !cache[i].stale) {
+                        cache[i].stale=true;
+                        if(!i) cache[i].detail+=L"\r\n"+next.detail;
+                    }
                     else if(next.percent>=0 || !next.detail.empty()) cache[i]=next;
                     else if(cache[i].percent>=0) cache[i].stale=true;
                     else cache[i].detail=L"未取得额度，请检查网络和登录状态";

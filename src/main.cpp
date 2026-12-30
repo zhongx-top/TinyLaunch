@@ -31,6 +31,7 @@
 
 #include "ai_quota.h"
 #include "agy_install.h"
+#include "updates.h"
 struct Item { std::wstring name, target, args, dir, group, icon; };
 enum class SystemAction { None,Desktop,MonitorOff,Lock,SignOut };
 SystemAction SystemActionFor(const std::wstring& target) {
@@ -183,6 +184,7 @@ void EnsureGroups() {
     activeGroup=std::clamp(activeGroup,0,(int)groups.size()-1);
 }
 void Load() {
+    updates::enabled=GetPrivateProfileIntW(L"General",L"AutoUpdate",1,configPath.c_str())!=0;
     gifwall::separate=GetPrivateProfileIntW(L"General",L"SeparateWallpapers",0,configPath.c_str())!=0;
     gifwall::profiles.clear();
     auto countScreens=std::min(128u,GetPrivateProfileIntW(L"General",L"WallpaperCount",0,configPath.c_str()));
@@ -243,6 +245,7 @@ bool Save() {
         auto quoted=L"\""+value+L"\"";
         if(!WritePrivateProfileStringW(sec,key,quoted.c_str(),temp.c_str())) ok=false;
     };
+    put(L"General",L"AutoUpdate",updates::enabled?L"1":L"0");
     put(L"General",L"SeparateWallpapers",gifwall::separate?L"1":L"0");
     put(L"General",L"WallpaperCount",std::to_wstring(gifwall::profiles.size()));
     int screenIndex=0;
@@ -747,7 +750,11 @@ LRESULT CALLBACK SettingsProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         settings=h;
         startupCheck=Control(L"BUTTON",L"开机自启",WS_TABSTOP|BS_AUTOCHECKBOX,24,22,180,30,107);
         Control(L"BUTTON",L"系统壁纸轮播…",WS_TABSTOP,216,22,140,30,127);
-        autoHideCheck=Control(L"BUTTON",L"点击其它区域自动隐藏",WS_TABSTOP|BS_AUTOCHECKBOX,24,67,330,30,109);
+        autoHideCheck=Control(L"BUTTON",L"点击其它区域自动隐藏",WS_TABSTOP|BS_AUTOCHECKBOX,24,67,190,30,109);
+        auto updateCheck=Control(L"BUTTON",L"自动更新",WS_TABSTOP|BS_AUTOCHECKBOX,216,67,140,30,137);
+        SetWindowTheme(updateCheck,L"",L"");
+        CheckDlgButton(h,137,updates::enabled?BST_CHECKED:BST_UNCHECKED);
+        Control(L"BUTTON",L"检查更新",WS_TABSTOP,148,606,98,34,138);
         for(HWND check:{startupCheck,autoHideCheck}) SetWindowTheme(check,L"",L"");
         SendMessageW(startupCheck,BM_SETCHECK,StartupEnabled()?BST_CHECKED:BST_UNCHECKED,0);
         SendMessageW(autoHideCheck,BM_SETCHECK,autoHide?BST_CHECKED:BST_UNCHECKED,0);
@@ -799,7 +806,17 @@ LRESULT CALLBACK SettingsProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     }
     case WM_COMMAND: {
         int id=LOWORD(wp),code=HIWORD(wp);
-        if(id==107 && code==BN_CLICKED) {
+        if(id==137 && code==BN_CLICKED) {
+            bool old=updates::enabled;
+            updates::enabled=IsDlgButtonChecked(h,137)==BST_CHECKED;
+            if(!SavePreferences(h)) {
+                updates::enabled=old;
+                CheckDlgButton(h,137,old?BST_CHECKED:BST_UNCHECKED);
+            } else if(updates::enabled) updates::Begin(host,false);
+        } else if(id==138 && code==BN_CLICKED) {
+            updates::Begin(host,true);
+            if(updates::job) SetDlgItemTextW(h,138,L"检查中…");
+        } else if(id==107 && code==BN_CLICKED) {
             bool enabled=SendMessageW(startupCheck,BM_GETCHECK,0,0)==BST_CHECKED;
             if(!SetStartup(enabled)) {
                 SendMessageW(startupCheck,BM_SETCHECK,StartupEnabled()?BST_CHECKED:BST_UNCHECKED,0);
@@ -1630,7 +1647,9 @@ HICON codexLightIcon=nullptr;
 HICON LoadQuotaIcon(int index,bool light=false) {
     const int size=Scale(16);
     if(index==0) {
-        auto cli=quota::Executable(0);
+        auto packages=quota::CodexPaths(true);
+        if(packages.empty()) return nullptr;
+        const auto& cli=packages.front();
         const auto root=cli.rfind(L"\\app\\resources\\");
         if(root==std::wstring::npos) return nullptr;
         auto path=cli.substr(0,root)+L"\\assets\\Square44x44Logo.targetsize-"+
@@ -1855,6 +1874,15 @@ void ConfigureMetrics() {
 LRESULT CALLBACK HostProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     static const UINT explorerReady=RegisterWindowMessageW(L"TaskbarCreated");
     constexpr UINT screenTimer=810;
+    if(msg==WM_TIMER && wp==updates::tick) {
+        SetTimer(h,updates::tick,6*60*60*1000,nullptr);
+        updates::Begin(h,false);
+        return 0;
+    }
+    if(msg==WM_TIMER && wp==updates::poll) {
+        updates::Poll(h,settings,settings || panelInteraction || (panel && IsWindowVisible(panel)),ExePath());
+        return 0;
+    }
     if(msg==WM_DISPLAYCHANGE || (msg==WM_DEVICECHANGE && wp==7) || (explorerReady && msg==explorerReady)) {
         SetTimer(h,screenTimer,1200,nullptr);
         return DefWindowProcW(h,msg,wp,lp);
@@ -1969,6 +1997,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR command,int) {
     RegisterHotKey(host,1,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'Q');
     ConfigureMetrics(); quota::Start();
     gifwall::Apply(host);
+    updates::Acknowledge(command);
+    if(!previewMode) SetTimer(host,updates::tick,20000,nullptr);
     if(wcsstr(command,L"--settings")) OpenSettings();
     else if(wcsstr(command,L"--show")) { POINT p; GetCursorPos(&p); Popup(p); }
     MSG message;
@@ -1982,5 +2012,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR command,int) {
     for(HICON icon:icons) if(icon) DestroyIcon(icon);
     for(HICON icon:spaceIcons) if(icon) DestroyIcon(icon);
     DeleteObject(font); DeleteObject(iconFont); if(tileGlyphFont) DeleteObject(tileGlyphFont);
-    DeleteObject(darkBrush); DeleteObject(inputBrush); CloseHandle(single); return 0;
+    DeleteObject(darkBrush); DeleteObject(inputBrush);
+    ReleaseMutex(single); CloseHandle(single);
+    if(!updates::restartTag.empty()) updates::Restart(executable,updates::restartTag);
+    return 0;
 }

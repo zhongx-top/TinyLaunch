@@ -6,7 +6,7 @@
 
 namespace agysetup {
 using std::wstring;
-inline bool SignedByGoogle(const wstring& file) {
+inline bool SignedBy(const wstring& file,const wchar_t* organization) {
     WINTRUST_FILE_INFO info{sizeof(info)};
     info.pcwszFilePath=file.c_str();
     WINTRUST_DATA trust{sizeof(trust)};
@@ -25,11 +25,12 @@ inline bool SignedByGoogle(const wstring& file) {
             wchar_t name[256]{};
             CertGetNameStringW(signer->pasCertChain[0].pCert,CERT_NAME_ATTR_TYPE,0,
                 (void*)szOID_ORGANIZATION_NAME,name,256);
-            valid=wcscmp(name,L"Google LLC")==0;
+            valid=wcscmp(name,organization)==0;
         }
     }
     trust.dwStateAction=WTD_STATEACTION_CLOSE;
     WinVerifyTrust(nullptr,&action,&trust);
     return valid;
 }
+inline bool SignedByGoogle(const wstring& file) { return SignedBy(file,L"Google LLC"); }
 }
