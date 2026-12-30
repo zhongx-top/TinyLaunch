@@ -4,6 +4,8 @@
 
 [下载最新版 · Windows x64](https://github.com/zhongx-top/TinyLaunch/releases/latest)
 
+<img src="docs/images/tinylaunch.png" alt="轻启深色启动面板，左侧为分类，右侧为常用应用" width="640">
+
 ## 开始使用
 
 1. 双击 `TinyLaunch.exe`，选择安装盘或「仅便携运行」。
