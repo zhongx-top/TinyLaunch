@@ -1400,12 +1400,16 @@ bool CanRemoveShortcut(int id) {
     return !spaceActive && id>=3000 && id-3000<(int)items.size() &&
         std::any_of(entries.begin(),entries.end(),[&](const auto& e){return e.id==id;});
 }
-void ConfirmRemoveShortcut(int id) {
+void RemovePanelShortcut(int id, bool confirm) {
     if(!CanRemoveShortcut(id)) return;
     bool previous=panelInteraction; panelInteraction=true;
     iconClickTracker.armed=false; iconClickId=0;
-    auto prompt=L"从面板删除「"+items[id-3000].name+L"」快捷图标？\n不会删除源程序、文件或文件夹。";
-    if(MessageBoxW(panel,prompt.c_str(),L"删除快捷图标",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2)==IDOK) {
+    bool approved=!confirm;
+    if(confirm) {
+        auto prompt=L"从面板删除「"+items[id-3000].name+L"」快捷图标？\n不会删除源程序、文件或文件夹。";
+        approved=MessageBoxW(panel,prompt.c_str(),L"删除快捷图标",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2)==IDOK;
+    }
+    if(approved) {
         if(!RemoveShortcut(id-3000)) MessageBoxW(panel,L"保存失败，快捷图标未删除。",L"轻启",MB_ICONINFORMATION);
         RebuildPanel();
     }
@@ -1421,7 +1425,7 @@ void PanelContextMenu(POINT p) {
     AppendMenuW(menu,MF_STRING,2,L"删除快捷图标…");
     int command=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,panel,nullptr); DestroyMenu(menu);
     if(command==1) EditCategory(id-3000,true);
-    else if(command==2) ConfirmRemoveShortcut(id);
+    else if(command==2) RemovePanelShortcut(id,true);
     panelInteraction=previous; SetHover(0);
     if(autoHide && !previewMode && !panelInteraction && GetForegroundWindow()!=panel) HidePanel();
 }
@@ -1472,7 +1476,7 @@ LRESULT CALLBACK PanelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         else if((GetKeyState(VK_CONTROL)&0x8000) && wp=='V') PasteClipboardPaths();
         else if(wp==VK_ESCAPE) HidePanel();
         else if(wp==VK_DELETE && !(lp&(1L<<30)) && !panelInteraction && !animationActive && GetCapture()!=h)
-            ConfirmRemoveShortcut(focusedId);
+            RemovePanelShortcut(focusedId,false);
         else if(wp==VK_F5 && spaceActive) { ReloadSpace(); RebuildPanel(); }
         else if(wp==VK_RETURN || wp==VK_SPACE) ActivateEntry(focusedId);
         else if(wp==VK_TAB || wp==VK_RIGHT || wp==VK_DOWN || wp==VK_LEFT || wp==VK_UP) {

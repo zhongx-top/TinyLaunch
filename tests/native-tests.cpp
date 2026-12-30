@@ -81,6 +81,12 @@ LRESULT CALLBACK TestPanelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
                     InterlockedExchange(&dragReorderSeen,1);
             }
         }
+        focusedId=3000;
+        SendMessageW(h,WM_KEYDOWN,VK_DELETE,1L<<30);
+        featuresOk=featuresOk && items.size()==beforeDrop+1;
+        SendMessageW(h,WM_KEYDOWN,VK_DELETE,1);
+        featuresOk=featuresOk && items.size()==beforeDrop && focusedId==0 &&
+            GetFileAttributesW(testDropPath.c_str())!=INVALID_FILE_ATTRIBUTES;
         if(groups.size()<2) { groups.push_back(L"拖动测试分类"); Save(); RebuildPanel(); }
         RECT firstGroup{},secondGroup{}; bool foundFirstGroup=false,foundSecondGroup=false;
         for(const auto& entry:entries) {
