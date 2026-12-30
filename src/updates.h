@@ -10,7 +10,7 @@ using std::wstring;
 using agysetup::Internet;
 using agysetup::FileHandle;
 using namespace winrt::Windows::Data::Json;
-inline constexpr wchar_t version[]=L"v1.1.0";
+inline constexpr wchar_t version[]=L"v1.1.2";
 inline constexpr wchar_t api[]=L"/repos/zhongx-top/TinyLaunch/releases";
 inline constexpr DWORD limit=32*1024*1024;
 inline bool enabled=true;

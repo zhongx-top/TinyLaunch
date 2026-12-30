@@ -32,6 +32,7 @@
 #include "ai_quota.h"
 #include "agy_install.h"
 #include "updates.h"
+#include "first_run.h"
 struct Item { std::wstring name, target, args, dir, group, icon; };
 enum class SystemAction { None,Desktop,MonitorOff,Lock,SignOut };
 SystemAction SystemActionFor(const std::wstring& target) {
@@ -500,6 +501,39 @@ std::wstring Expand(const std::wstring& s) {
     std::wstring result(n,L'\0'); ExpandEnvironmentStringsW(s.c_str(),result.data(),n);
     if(!result.empty()) result.pop_back(); return result;
 }
+// Read shell metadata only. Do not launch the link or invoke interactive resolution.
+bool ResolveLaunchLink(Item& entry) {
+    using Microsoft::WRL::ComPtr;
+    std::vector<wchar_t> buf(32768);
+    for(int depth=0;depth<8;++depth) {
+        ComPtr<IShellLinkW> link;
+        ComPtr<IPersistFile> file;
+        if(FAILED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link))) ||
+           FAILED(link.As(&file)) || FAILED(file->Load(entry.target.c_str(),STGM_READ))) return false;
+        if(link->GetPath(buf.data(),(int)buf.size(),nullptr,SLGP_RAWPATH)!=S_OK || !buf[0]) return false;
+        std::filesystem::path dest(Expand(buf.data()));
+        if(dest.is_relative()) dest=std::filesystem::path(entry.target).parent_path()/dest;
+        entry.target=dest.lexically_normal().wstring();
+        auto attrs=GetFileAttributesW(entry.target.c_str());
+        if(attrs==INVALID_FILE_ATTRIBUTES) return false;
+        if(SUCCEEDED(link->GetArguments(buf.data(),(int)buf.size())) && buf[0])
+            entry.args=std::wstring(buf.data())+(entry.args.empty()?L"":L" "+entry.args);
+        if(entry.dir.empty() && SUCCEEDED(link->GetWorkingDirectory(buf.data(),(int)buf.size())) && buf[0])
+            entry.dir=Expand(buf.data());
+        int index=0;
+        if(entry.icon.empty() && SUCCEEDED(link->GetIconLocation(buf.data(),(int)buf.size(),&index)) && buf[0]) {
+            auto icon=Expand(buf.data());
+            if(_wcsicmp(std::filesystem::path(icon).extension().c_str(),L".lnk") && quota::File(icon))
+                entry.icon=icon+L","+std::to_wstring(index);
+        }
+        if((attrs&FILE_ATTRIBUTE_DIRECTORY) || _wcsicmp(dest.extension().c_str(),L".lnk")) {
+            if(entry.dir.empty()) entry.dir=dest.parent_path().wstring();
+            return entry.args.find_first_of(L"\r\n")==std::wstring::npos &&
+                   entry.dir.find_first_of(L"\r\n")==std::wstring::npos;
+        }
+    }
+    return false;
+}
 struct DropResult { int added=0,duplicate=0,invalid=0; bool full=false,saved=true; };
 DropResult AddDroppedPaths(const std::vector<std::wstring>& paths) {
     DropResult result; auto beforeItems=items; auto beforeGroups=groups;
@@ -510,11 +544,6 @@ DropResult AddDroppedPaths(const std::vector<std::wstring>& paths) {
         path=absolute; while(path.size()>3 && (path.back()==L'\\' || path.back()==L'/')) path.pop_back();
         DWORD attributes=GetFileAttributesW(path.c_str());
         if(attributes==INVALID_FILE_ATTRIBUTES) { ++result.invalid; continue; }
-        bool duplicate=std::any_of(items.begin(),items.end(),[&](const Item& item) {
-            return item.group==group && _wcsicmp(Expand(item.target).c_str(),path.c_str())==0;
-        });
-        if(duplicate) { ++result.duplicate; continue; }
-        if(items.size()>=200) { result.full=true; continue; }
         auto slash=path.find_last_of(L"\\/");
         auto name=slash==std::wstring::npos?path:path.substr(slash+1);
         if(name.empty()) name=path;
@@ -526,7 +555,16 @@ DropResult AddDroppedPaths(const std::vector<std::wstring>& paths) {
             }
         }
         auto directory=slash==std::wstring::npos?L"":path.substr(0,slash+1);
-        items.push_back({name,path,L"",directory,group,L""}); ++result.added;
+        Item entry{name,path,L"",directory,group,L""};
+        if(!(attributes&FILE_ATTRIBUTE_DIRECTORY) && !_wcsicmp(std::filesystem::path(path).extension().c_str(),L".lnk")) {
+            entry.dir.clear();
+            if(!ResolveLaunchLink(entry)) { ++result.invalid; continue; }
+        }
+        if(std::any_of(items.begin(),items.end(),[&](const Item& item) {
+            return item.group==group && !_wcsicmp(Expand(item.target).c_str(),entry.target.c_str()) && item.args==entry.args;
+        })) { ++result.duplicate; continue; }
+        if(items.size()>=200) { result.full=true; continue; }
+        items.push_back(std::move(entry)); ++result.added;
     }
     if(result.added && !Save()) { items=beforeItems; groups=beforeGroups; result.added=0; result.saved=false; }
     if(result.added) { panelDirty=true; scrollRow=0; }
@@ -553,7 +591,7 @@ void AcceptPaths(const std::vector<std::wstring>& paths,bool truncated=false) {
     auto result=AddDroppedPaths(paths); RebuildPanel();
     if(!result.saved || result.invalid || result.full || truncated) {
         panelInteraction=true;
-        MessageBoxW(panel,!result.saved?L"保存失败，未添加项目。":result.full || truncated?L"最多支持 200 个启动项目，超出的项目未添加。":L"部分路径已失效，无法添加；有效项目已保存。",L"轻启",MB_ICONINFORMATION);
+        MessageBoxW(panel,!result.saved?L"保存失败，未添加项目。":result.full || truncated?L"最多支持 200 个启动项目，超出的项目未添加。":L"部分文件不存在，或快捷方式无法解析为本地目标。已跳过这些项目。",L"轻启",MB_ICONINFORMATION);
         panelInteraction=false;
     }
 }
@@ -673,32 +711,6 @@ void BrowseSpaceFolder(HWND owner) {
     else MessageBoxW(owner,L"无法保存此映射，请选择可访问的本地文件夹。",L"临时空间",MB_ICONINFORMATION);
 }
 #include "screen_wall_dialog.h"
-void UpdateGifControls() {
-    if(!settings) return;
-    for(int id:{128,129}) EnableWindow(GetDlgItem(settings,id),!gifwall::separate);
-    CheckDlgButton(settings,128,!gifwall::separate && gifwall::enabled?BST_CHECKED:BST_UNCHECKED);
-    auto name=gifwall::file.substr(gifwall::file.find_last_of(L"\\/")+1);
-    if(gifwall::separate) name=L"分屏模式 · "+std::to_wstring(gifwall::Screens().size())+L" 台显示器";
-    SetDlgItemTextW(settings,130,name.empty()?L"按屏幕设置壁纸":name.c_str());
-}
-void ChangeGif(HWND owner,bool enable,bool choose) {
-    if(gifwall::separate) return;
-    auto path=gifwall::file;
-    if(enable && (choose || path.empty())) {
-        path=gifwall::Pick(owner);
-        if(path.empty()) { UpdateGifControls(); return; }
-    }
-    auto old=gifwall::file;
-    bool wasEnabled=gifwall::enabled;
-    gifwall::file=path; gifwall::enabled=enable;
-    if(!SavePreferences(owner)) { gifwall::file=old; gifwall::enabled=wasEnabled; }
-    else if(!enable) gifwall::Stop();
-    else if(!gifwall::Start(host,path)) {
-        gifwall::enabled=false; Save();
-        MessageBoxW(owner,L"无法启动 GIF 播放线程。",L"GIF 壁纸",MB_ICONERROR);
-    }
-    UpdateGifControls();
-}
 INT_PTR CALLBACK QuotaProc(HWND h,UINT msg,WPARAM wp,LPARAM) {
     constexpr int periods[]={30,60,300};
     if(msg==WM_INITDIALOG) {
@@ -749,12 +761,12 @@ LRESULT CALLBACK SettingsProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     case WM_CREATE: {
         settings=h;
         startupCheck=Control(L"BUTTON",L"开机自启",WS_TABSTOP|BS_AUTOCHECKBOX,24,22,180,30,107);
-        Control(L"BUTTON",L"系统壁纸轮播…",WS_TABSTOP,216,22,140,30,127);
+        Control(L"BUTTON",L"桌面壁纸设置…",WS_TABSTOP,216,22,140,30,136);
         autoHideCheck=Control(L"BUTTON",L"点击其它区域自动隐藏",WS_TABSTOP|BS_AUTOCHECKBOX,24,67,190,30,109);
         auto updateCheck=Control(L"BUTTON",L"自动更新",WS_TABSTOP|BS_AUTOCHECKBOX,216,67,140,30,137);
         SetWindowTheme(updateCheck,L"",L"");
         CheckDlgButton(h,137,updates::enabled?BST_CHECKED:BST_UNCHECKED);
-        Control(L"BUTTON",L"检查更新",WS_TABSTOP,148,606,98,34,138);
+        Control(L"BUTTON",L"检查更新",WS_TABSTOP,148,535,98,34,138);
         for(HWND check:{startupCheck,autoHideCheck}) SetWindowTheme(check,L"",L"");
         SendMessageW(startupCheck,BM_SETCHECK,StartupEnabled()?BST_CHECKED:BST_UNCHECKED,0);
         SendMessageW(autoHideCheck,BM_SETCHECK,autoHide?BST_CHECKED:BST_UNCHECKED,0);
@@ -794,14 +806,8 @@ LRESULT CALLBACK SettingsProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             SendMessageW(combo,CB_SETCURSEL,quota::fiveHour[i],0);
             EnableWindow(combo,quota::enabled[i]);
         }
-        HWND gifCheck=Control(L"BUTTON",L"GIF 动态壁纸",WS_TABSTOP|BS_AUTOCHECKBOX,24,529,185,30,128);
-        SetWindowTheme(gifCheck,L"",L"");
-        Control(L"BUTTON",L"选择 GIF 并播放…",WS_TABSTOP,216,529,140,30,129);
-        Control(L"STATIC",L"",SS_ENDELLIPSIS|SS_NOPREFIX,24,573,185,24,130);
-        Control(L"BUTTON",L"分屏壁纸…",WS_TABSTOP,216,568,140,30,136);
-        UpdateGifControls();
-        Control(L"BUTTON",L"退出程序",WS_TABSTOP,24,606,116,34,122);
-        Control(L"BUTTON",L"完成",WS_TABSTOP|BS_DEFPUSHBUTTON,254,606,102,34,108);
+        Control(L"BUTTON",L"退出程序",WS_TABSTOP,24,535,116,34,122);
+        Control(L"BUTTON",L"完成",WS_TABSTOP|BS_DEFPUSHBUTTON,254,535,102,34,108);
         ApplyWindowTheme(h); return 0;
     }
     case WM_COMMAND: {
@@ -863,13 +869,8 @@ LRESULT CALLBACK SettingsProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             gifwall::ScreenDialog dlg;
             if(DialogBoxParamW(app,MAKEINTRESOURCEW(500),h,gifwall::ScreenDialog::Proc,(LPARAM)&dlg)==IDOK) {
                 if(!gifwall::Apply(host)) MessageBoxW(h,L"部分屏幕未能启动壁纸。",L"分屏壁纸",MB_ICONWARNING);
-                UpdateGifControls();
             }
-        } else if(id==127 && code==BN_CLICKED) {
-            if(slideshow::Open(h) && !gifwall::separate && gifwall::enabled) ChangeGif(h,false,false);
-        } else if(id==128 && code==BN_CLICKED) ChangeGif(h,IsDlgButtonChecked(h,128)==BST_CHECKED,false);
-        else if(id==129 && code==BN_CLICKED) ChangeGif(h,true,true);
-        else if(id==108) SendMessageW(h,WM_CLOSE,0,0);
+        } else if(id==108) SendMessageW(h,WM_CLOSE,0,0);
         else if(id==122 && code==BN_CLICKED) {
             if(MessageBoxW(h,L"确认退出轻启？\n退出后将停止响应任务栏双击。",L"退出程序",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2)==IDOK && CommitSettings(h))
                 PostMessageW(host,WM_CLOSE,0,0);
@@ -936,7 +937,7 @@ void OpenSettings() {
     panelInteraction=true; StopAnimation();
     if(panel && IsWindowVisible(panel)) { ShowPanelInstant(); EnableWindow(panel,FALSE); }
     if(!settings) CreateWindowExW(WS_EX_DLGMODALFRAME|WS_EX_TOPMOST,L"TinyLaunchSettings",L"轻启 · 设置",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU,
-        CW_USEDEFAULT,CW_USEDEFAULT,Scale(396),Scale(704),nullptr,nullptr,app,nullptr);
+        CW_USEDEFAULT,CW_USEDEFAULT,Scale(396),Scale(633),nullptr,nullptr,app,nullptr);
     if(!settings) { panelInteraction=false; if(panel) EnableWindow(panel,TRUE); return; }
     ShowWindow(settings,SW_SHOWNORMAL); ShowWindow(settings,SW_SHOW); SetForegroundWindow(settings);
 }
@@ -1090,7 +1091,8 @@ void PaintScene(HDC dc,int width,int height) {
         if(selected || hover || entry.id==focusedId || iconDrag.active && entry.id==3000+iconDrag.source ||
            categoryDrag.active && entry.id==2000+categoryDrag.source)
             Rounded(dc,r,hover?colors.hover:selected?colors.selected:colors.focus);
-        if(iconDrag.active && entry.id==3000+iconDrag.target || categoryDrag.active && entry.id==2000+categoryDrag.target) {
+        if((entry.id==focusedId && entry.id>=3000 && entry.id<4000 && !iconDrag.active) ||
+           (iconDrag.active && entry.id==3000+iconDrag.target) || (categoryDrag.active && entry.id==2000+categoryDrag.target)) {
             HPEN pen=CreatePen(PS_SOLID,Scale(2),colors.accent);
             HGDIOBJ oldPen=SelectObject(dc,pen),oldBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
             RoundRect(dc,r.left,r.top,r.right,r.bottom,Scale(8),Scale(8));
@@ -1394,6 +1396,21 @@ void SpaceContextMenu(POINT p,int id) {
     ReloadSpace(); RebuildPanel(); panelInteraction=previous; SetFocus(panel);
     if(autoHide && !previewMode && !panelInteraction && GetForegroundWindow()!=panel) HidePanel();
 }
+bool CanRemoveShortcut(int id) {
+    return !spaceActive && id>=3000 && id-3000<(int)items.size() &&
+        std::any_of(entries.begin(),entries.end(),[&](const auto& e){return e.id==id;});
+}
+void ConfirmRemoveShortcut(int id) {
+    if(!CanRemoveShortcut(id)) return;
+    bool previous=panelInteraction; panelInteraction=true;
+    iconClickTracker.armed=false; iconClickId=0;
+    auto prompt=L"从面板删除「"+items[id-3000].name+L"」快捷图标？\n不会删除源程序、文件或文件夹。";
+    if(MessageBoxW(panel,prompt.c_str(),L"删除快捷图标",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2)==IDOK) {
+        if(!RemoveShortcut(id-3000)) MessageBoxW(panel,L"保存失败，快捷图标未删除。",L"轻启",MB_ICONINFORMATION);
+        RebuildPanel();
+    }
+    panelInteraction=previous; SetFocus(panel);
+}
 void PanelContextMenu(POINT p) {
     POINT local=p; ScreenToClient(panel,&local); int id=HitEntry(local);
     if(id==1999) { OpenSettings(); return; }
@@ -1404,13 +1421,7 @@ void PanelContextMenu(POINT p) {
     AppendMenuW(menu,MF_STRING,2,L"删除快捷图标…");
     int command=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,panel,nullptr); DestroyMenu(menu);
     if(command==1) EditCategory(id-3000,true);
-    else if(command==2) {
-        auto prompt=L"从面板删除「"+items[id-3000].name+L"」快捷图标？\n不会删除源程序、文件或文件夹。";
-        if(MessageBoxW(panel,prompt.c_str(),L"删除快捷图标",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2)==IDOK) {
-            if(!RemoveShortcut(id-3000)) MessageBoxW(panel,L"保存失败，快捷图标未删除。",L"轻启",MB_ICONINFORMATION);
-            RebuildPanel();
-        }
-    }
+    else if(command==2) ConfirmRemoveShortcut(id);
     panelInteraction=previous; SetHover(0);
     if(autoHide && !previewMode && !panelInteraction && GetForegroundWindow()!=panel) HidePanel();
 }
@@ -1460,6 +1471,8 @@ LRESULT CALLBACK PanelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         if((GetKeyState(VK_CONTROL)&0x8000) && wp=='C') CopyFocusedPath();
         else if((GetKeyState(VK_CONTROL)&0x8000) && wp=='V') PasteClipboardPaths();
         else if(wp==VK_ESCAPE) HidePanel();
+        else if(wp==VK_DELETE && !(lp&(1L<<30)) && !panelInteraction && !animationActive && GetCapture()!=h)
+            ConfirmRemoveShortcut(focusedId);
         else if(wp==VK_F5 && spaceActive) { ReloadSpace(); RebuildPanel(); }
         else if(wp==VK_RETURN || wp==VK_SPACE) ActivateEntry(focusedId);
         else if(wp==VK_TAB || wp==VK_RIGHT || wp==VK_DOWN || wp==VK_LEFT || wp==VK_UP) {
@@ -1560,7 +1573,8 @@ LRESULT CALLBACK PanelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         }
         POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
         if(hadCapture && !wasResizing && selected && selected==HitEntry(point)) {
-            if(ShouldActivateClick(selected,point,(DWORD)GetMessageTime())) ActivateEntry(selected);
+            if((wp&MK_CONTROL) && CanRemoveShortcut(selected)) { iconClickTracker.armed=false; iconClickId=0; }
+            else if(ShouldActivateClick(selected,point,(DWORD)GetMessageTime())) ActivateEntry(selected);
         } else { iconClickTracker.armed=false; iconClickId=0; }
         return 0;
     }
@@ -1589,6 +1603,7 @@ void Popup(POINT p) {
     int x=std::clamp(p.x-width/2,monitor.rcWork.left,std::max(monitor.rcWork.left,monitor.rcWork.right-width));
     int y=std::clamp(p.y-height-Scale(12),monitor.rcWork.top,std::max(monitor.rcWork.top,monitor.rcWork.bottom-height));
     bool wasVisible=IsWindowVisible(panel)!=FALSE;
+    if(!wasVisible) focusedId=0;
     SetWindowPos(panel,HWND_TOPMOST,x,y,width,height,SWP_NOACTIVATE);
     if(spaceActive) ReloadSpace();
     RebuildPanel(); animationAnchor={p.x,std::max(p.y,monitor.rcWork.bottom+Scale(6))};
@@ -1890,7 +1905,6 @@ LRESULT CALLBACK HostProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==WM_TIMER && wp==screenTimer) {
         KillTimer(h,screenTimer);
         if(gifwall::separate || gifwall::enabled) gifwall::Apply(h,true);
-        UpdateGifControls();
         return 0;
     }
     switch(msg) {
@@ -1922,7 +1936,6 @@ LRESULT CALLBACK HostProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             for(const auto& s:gifwall::Screens()) if(s.id==id) label=s.label;
             MessageBoxW(settings,(label+L" 播放失败，请检查文件和桌面资源管理器。").c_str(),L"轻启",MB_ICONWARNING);
         }
-        UpdateGifControls();
         return 0;
     }
     case ShowMenuMessage: { POINT p{(LONG)wp,(LONG)lp}; Popup(p); return 0; }
@@ -1963,6 +1976,21 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR command,int) {
     }
     struct Apartment { HRESULT result=OleInitialize(nullptr); ~Apartment() { if(SUCCEEDED(result)) OleUninitialize(); } } apartment;
     const auto executable=ExePath();
+    bool firstLaunch=firstRun::Needed(command,executable);
+    if(firstLaunch) {
+        firstRun::Dialog setup{executable,{},{}};
+        auto result=DialogBoxParamW(instance,MAKEINTRESOURCEW(600),nullptr,firstRun::Dialog::Proc,(LPARAM)&setup);
+        if(result==-1) MessageBoxW(nullptr,L"无法打开首次运行向导。",L"轻启",MB_ICONERROR);
+        if(result!=IDOK || !firstRun::Same(executable,setup.target)) {
+            ReleaseMutex(single); CloseHandle(single);
+            if(result==IDOK && !firstRun::Launch(setup.target)) {
+                auto msg=L"程序已复制，但启动失败。请打开：\n"+setup.target.wstring()+L"\nWindows 错误 "+std::to_wstring(GetLastError());
+                MessageBoxW(nullptr,msg.c_str(),L"轻启",MB_ICONERROR);
+                return 1;
+            }
+            return result==-1?1:0;
+        }
+    }
     const auto separator=executable.find_last_of(L"\\/");
     if(separator==std::wstring::npos) return 1;
     configPath=executable.substr(0,separator+1)+L"config.ini";
@@ -2000,7 +2028,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR command,int) {
     updates::Acknowledge(command);
     if(!previewMode) SetTimer(host,updates::tick,20000,nullptr);
     if(wcsstr(command,L"--settings")) OpenSettings();
-    else if(wcsstr(command,L"--show")) { POINT p; GetCursorPos(&p); Popup(p); }
+    else if(firstLaunch || wcsstr(command,L"--show")) { POINT p; GetCursorPos(&p); Popup(p); }
     MSG message;
     while(GetMessageW(&message,nullptr,0,0)>0) {
         if(settings && IsDialogMessageW(settings,&message)) continue;

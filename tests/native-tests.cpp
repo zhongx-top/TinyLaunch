@@ -148,9 +148,9 @@ LRESULT CALLBACK TestPanelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         quota::enabled[0]=quota::enabled[1]=false; ConfigureMetrics();
         monitorOk=monitorOk && !metricsWindow && !metricDC && !metricFont && !metricBitmap;
         if(monitorOk) InterlockedExchange(&monitorSeen,1);
-        HWND compact=CreateWindowExW(0,L"TinyLaunchSettings",L"Settings test",WS_OVERLAPPED,0,0,Scale(396),Scale(704),nullptr,nullptr,app,nullptr);
+        HWND compact=CreateWindowExW(0,L"TinyLaunchSettings",L"Settings test",WS_OVERLAPPED,0,0,Scale(396),Scale(633),nullptr,nullptr,app,nullptr);
         featuresOk=featuresOk && compact && GetDlgItem(compact,137) && GetDlgItem(compact,138) && GetDlgItem(compact,107) && GetDlgItem(compact,109) && GetDlgItem(compact,120) && GetDlgItem(compact,122) &&
-            GetDlgItem(compact,124) && GetDlgItem(compact,125) && GetDlgItem(compact,126) && GetDlgItem(compact,127) && GetDlgItem(compact,128) && GetDlgItem(compact,129) && GetDlgItem(compact,130) && !GetDlgItem(compact,100) && SendMessageW(GetDlgItem(compact,121),CB_GETCOUNT,0,0)==3 && SendMessageW(GetDlgItem(compact,123),CB_GETCOUNT,0,0)==2;
+            GetDlgItem(compact,124) && GetDlgItem(compact,125) && GetDlgItem(compact,126) && GetDlgItem(compact,136) && !GetDlgItem(compact,127) && !GetDlgItem(compact,128) && !GetDlgItem(compact,129) && !GetDlgItem(compact,130) && !GetDlgItem(compact,100) && SendMessageW(GetDlgItem(compact,121),CB_GETCOUNT,0,0)==3 && SendMessageW(GetDlgItem(compact,123),CB_GETCOUNT,0,0)==2;
         if(compact) {
             for(int i=0;i<2;++i) {
                 HWND combo=GetDlgItem(compact,134+i);
@@ -200,6 +200,33 @@ DWORD WINAPI MenuObserver(void*) {
     }
     PostMessageW(host,WM_CLOSE,0,0); return 0;
 }
+bool TestInstallWizard() {
+    using namespace firstRun;
+    path root=path(testDropPath)/L"安装测试";
+    auto exe=Destination(root),link=root/L"轻启.lnk",ini=exe.parent_path()/L"config.ini";
+    if(Destination(L"D:\\")!=L"D:\\TinyLaunch\\TinyLaunch.exe" || !Needed(L"",exe) ||
+       Needed(L"--background",exe) || Needed(L"--show",exe) || Needed(L"--install-agy",exe) ||
+       Needed(L"--background --updated 123 v1.1.2",exe) || Needed(L"--background --rollback v1.1.2",exe)) return false;
+    Dialog wizard{ExePath(),{},{}};
+    HWND h=CreateDialogParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(600),nullptr,Dialog::Proc,(LPARAM)&wizard);
+    if(!h) return false;
+    bool ok=!wizard.destinations.empty() && GetDlgItem(h,604) && GetDlgItem(h,603);
+    for(int i=0;i<(int)wizard.destinations.size();++i) {
+        SendDlgItemMessageW(h,601,CB_SETCURSEL,i,0);
+        SendMessageW(h,WM_COMMAND,MAKEWPARAM(601,CBN_SELCHANGE),0);
+        ok=ok && wizard.target==wizard.destinations[i] && Text(GetDlgItem(h,602))==wizard.target.parent_path().wstring();
+    }
+    DestroyWindow(h);
+    if(Prepare(ExePath(),exe)!=ERROR_SUCCESS) return false;
+    ok=ok && quota::File(exe.wstring()) && Prepare(exe,exe)==0 && Shortcut(exe,link) && !Shortcut(exe,link);
+    Item item{L"轻启",link.wstring()};
+    ok=ok && ResolveLaunchLink(item) && Same(item.target,exe) && item.args==L"--show";
+    ok=ok && WritePrivateProfileStringW(L"General",L"AutoUpdate",L"0",ini.c_str()) &&
+        !Needed(L"",exe) && Prepare(ExePath(),exe)!=0 && GetPrivateProfileIntW(L"General",L"AutoUpdate",1,ini.c_str())==0;
+    DeleteFileW(link.c_str()); DeleteFileW(ini.c_str()); DeleteFileW(exe.c_str());
+    RemoveDirectoryW(exe.parent_path().c_str()); RemoveDirectoryW(root.c_str());
+    return ok;
+}
 bool TestSlideshow() {
     using Microsoft::WRL::ComPtr;
     auto folder=JoinPath(testDropPath,L"轮播 测试");
@@ -234,9 +261,16 @@ bool TestSlideshow() {
             SendDlgItemMessageW(screenUi,id,CB_SETCURSEL,index,0);
             SendMessageW(screenUi,WM_COMMAND,MAKEWPARAM(id,CBN_SELCHANGE),0);
         };
+        auto shown=[&](int id){return (GetWindowLongW(GetDlgItem(screenUi,id),GWL_STYLE)&WS_VISIBLE)!=0;};
+        select(501,0);
+        valid=valid && shown(510) && !shown(515) && !shown(502) && editor.Validate(screenUi);
+        select(501,1);
+        valid=valid && !shown(510) && shown(515) && !shown(502);
+        select(501,2);
+        valid=valid && !shown(510) && !shown(515) && shown(502);
         select(503,3); select(506,4);
         editor.Current().path=folder;
-        valid=valid && IsWindowEnabled(GetDlgItem(screenUi,506)) && IsDlgButtonChecked(screenUi,501)==BST_CHECKED;
+        valid=valid && IsWindowEnabled(GetDlgItem(screenUi,506)) && editor.display==gifwall::ScreenDialog::Individual;
         if(editor.screens.size()>1) {
             select(502,1); select(503,2); editor.Current().path=second;
             valid=valid && !IsWindowEnabled(GetDlgItem(screenUi,507));
@@ -315,6 +349,15 @@ int wmain() {
     CreateDirectoryW(testDropPath.c_str(),nullptr);
     auto executable=testDropPath+L"\\中文软件.exe", shortcut=testDropPath+L"\\快捷方式.lnk";
     for(const auto& path:{executable,shortcut}) { HANDLE file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr); if(file!=INVALID_HANDLE_VALUE) CloseHandle(file); }
+    if(FAILED(OleInitialize(nullptr))) return 3;
+    {
+        Microsoft::WRL::ComPtr<IShellLinkW> link;
+        Microsoft::WRL::ComPtr<IPersistFile> file;
+        if(FAILED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link))) ||
+           FAILED(link->SetPath(executable.c_str())) || FAILED(link->SetArguments(L"--profile \"测试 1\"")) ||
+           FAILED(link->SetWorkingDirectory(testDropPath.c_str())) || FAILED(link->SetIconLocation(executable.c_str(),2)) ||
+           FAILED(link.As(&file)) || FAILED(file->Save(shortcut.c_str(),TRUE))) return 4;
+    }
     HGLOBAL copiedHandle=PathDropHandle(shortcut);
     bool clipboardFormatOk=copiedHandle && PathsFromDrop((HDROP)copiedHandle)==std::vector<std::wstring>{shortcut};
     if(copiedHandle) GlobalFree(copiedHandle);
@@ -324,7 +367,14 @@ int wmain() {
     auto dropped=AddDroppedPaths({testDropPath,executable,shortcut,testDropPath,testDropPath+L"\\missing"});
     bool dropOk=dropped.saved && dropped.added==3 && dropped.duplicate==1 && dropped.invalid==1 && items[0].target==testDropPath &&
         items[1].name==L"中文软件" && items[2].name==L"快捷方式" && items[0].group==L"拖入分类";
-    items.clear(); Load(); dropOk=dropOk && items.size()==3 && items[0].target==testDropPath && items[2].target==shortcut;
+    dropOk=dropOk && AddDroppedPaths({shortcut}).duplicate==1 && DeleteFileW(shortcut.c_str());
+    OleUninitialize();
+    items.clear(); Load(); dropOk=dropOk && items.size()==3 && items[0].target==testDropPath && items[2].target==executable &&
+        items[2].args==L"--profile \"测试 1\"" && items[2].dir==testDropPath && items[2].icon==executable+L",2";
+    if(items.size()!=3) return 5;
+    entries={{3002,{},L"快捷方式"}};
+    dropOk=dropOk && CanRemoveShortcut(3002) && !CanRemoveShortcut(3000) && !CanRemoveShortcut(2000);
+    spaceActive=true; dropOk=dropOk && !CanRemoveShortcut(3002); spaceActive=false; entries.clear();
     auto original=items[0];
     bool renameOk=UpdateItemName(0,L"  文件夹快捷入口  ") && items[0].name==L"文件夹快捷入口" &&
         items[0].target==original.target && items[0].args==original.args && items[0].dir==original.dir && items[0].group==original.group &&
@@ -340,7 +390,7 @@ int wmain() {
     items=shortcuts; Save();
     auto reorderFixture=std::vector<Item>{shortcuts[0],{L"另一分类",shortcut,L"",L"",L"常用",L""},shortcuts[1],shortcuts[2]};
     items=reorderFixture; bool reorderOk=Save() && MoveShortcut(0,3) && items[0].name==L"另一分类" &&
-        items[1].target==executable && items[2].target==shortcut && items[3].target==testDropPath;
+        items[1].target==executable && items[2].target==executable && items[2].args==shortcuts[2].args && items[3].target==testDropPath;
     items.clear(); Load();
     reorderOk=reorderOk && items.size()==4 && items[3].target==testDropPath && MoveShortcut(3,1) &&
         items[1].target==testDropPath && !MoveShortcut(0,1);
@@ -417,6 +467,9 @@ int wmain() {
     HRESULT apartment=OleInitialize(nullptr);
     bool recycleOk=false,shellActionAvailable=false;
     if(SUCCEEDED(apartment)) {
+        bool installOk=TestInstallWizard();
+        std::wcout << L"Install wizard / disk / shortcut / update bypass / existing files: " << (installOk?L"PASS":L"FAIL") << L"\n";
+        ok=ok && installOk;
         bool gifOk=TestGifWallpaper(testDropPath);
         std::wcout << L"GIF timing / disposal / transparency / loop / desktop layer / cleanup: " << (gifOk?L"PASS":L"FAIL") << L"\n";
         ok=ok && gifOk;

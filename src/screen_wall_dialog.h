@@ -43,7 +43,31 @@ inline void Identify(HWND h,const std::vector<Screen>& screens) {
     if(old) SetThreadDpiAwarenessContext(old);
 }
 struct ScreenDialog {
+    enum Display { Windows, Span, Individual };
+    Display display=separate?Individual:enabled?Span:Windows;
+    std::wstring spanFile=file;
     Profiles draft=profiles;
+    void Layout(HWND h) {
+        bool individual=display==Individual;
+        for(int id:{502,503,504,505,506,507,508,509,511,512,513})
+            ShowWindow(GetDlgItem(h,id),individual?SW_SHOW:SW_HIDE);
+        ShowWindow(GetDlgItem(h,514),individual?SW_HIDE:SW_SHOW);
+        ShowWindow(GetDlgItem(h,510),display==Windows?SW_SHOW:SW_HIDE);
+        for(int id:{515,516}) ShowWindow(GetDlgItem(h,id),display==Span?SW_SHOW:SW_HIDE);
+        SetDlgItemTextW(h,514,display==Windows?
+            L"使用 Windows 桌面背景，停止轻启的壁纸播放。下方的系统轮播设置会直接应用到 Windows。":
+            L"选择一张动态 GIF 覆盖整个桌面。支持最多 1000 万像素，最高 30 帧/秒。");
+        SetDlgItemTextW(h,515,spanFile.empty()?L"尚未选择 GIF":spanFile.c_str());
+        RECT client{},outer{},units{0,0,0,individual?215:156};
+        GetClientRect(h,&client); GetWindowRect(h,&outer); MapDialogRect(h,&units);
+        SetWindowPos(h,nullptr,0,0,outer.right-outer.left,outer.bottom-outer.top-client.bottom+units.bottom,
+            SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+        for(int id:{517,IDOK,IDCANCEL}) {
+            RECT r{}; GetWindowRect(GetDlgItem(h,id),&r); MapWindowPoints(nullptr,h,(POINT*)&r,2);
+            RECT y{0,0,0,(individual?215:156)-(id==517?38:30)}; MapDialogRect(h,&y);
+            SetWindowPos(GetDlgItem(h,id),nullptr,r.left,y.bottom,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+        }
+    }
     std::vector<Screen> screens;
     int selected=0;
     Choice& Current() { return draft[screens[selected].id]; }
@@ -79,7 +103,12 @@ struct ScreenDialog {
         ShowChoice(h);
     }
     bool Validate(HWND h) {
-        if(!IsDlgButtonChecked(h,501)) return true;
+        if(display==Windows) return true;
+        if(display==Span) {
+            try { Decoder decoder; if(!spanFile.empty() && decoder.Open(spanFile)) return true; } catch(...) {}
+            MessageBoxW(h,L"请选择有效的本地多帧 GIF。",L"桌面壁纸设置",MB_ICONWARNING);
+            return false;
+        }
         for(size_t i=0;i<screens.size();++i) {
             auto& c=draft[screens[i].id];
             if(c.mode==Mode::System) continue;
@@ -107,7 +136,10 @@ struct ScreenDialog {
         if(msg==WM_INITDIALOG) {
             self=(ScreenDialog*)lp;
             SetWindowLongPtrW(h,DWLP_USER,lp);
-            CheckDlgButton(h,501,separate?BST_CHECKED:BST_UNCHECKED);
+            for(auto label:{L"Windows 系统壁纸",L"跨屏 GIF 动态壁纸",L"按显示器分别设置"})
+                SendDlgItemMessageW(h,501,CB_ADDSTRING,0,(LPARAM)label);
+            SendDlgItemMessageW(h,501,CB_SETCURSEL,self->display,0);
+            self->Layout(h);
             for(auto label:{L"系统壁纸",L"GIF 动态壁纸",L"静态图片",L"图片轮播"})
                 SendDlgItemMessageW(h,503,CB_ADDSTRING,0,(LPARAM)label);
             for(int m:periods) {
@@ -123,13 +155,34 @@ struct ScreenDialog {
         if(msg==WM_CLOSE || (msg==WM_COMMAND && LOWORD(wp)==IDCANCEL)) { EndDialog(h,IDCANCEL); return TRUE; }
         if(msg!=WM_COMMAND) return FALSE;
         int id=LOWORD(wp),code=HIWORD(wp);
+        if(id==501 && code==CBN_SELCHANGE) {
+            int index=(int)SendDlgItemMessageW(h,501,CB_GETCURSEL,0,0);
+            if(index>=Windows && index<=Individual) self->display=(Display)index;
+            self->Layout(h);
+            return TRUE;
+        }
+        if(id==516) {
+            auto path=Pick(h);
+            if(!path.empty()) { self->spanFile=path; self->Layout(h); }
+            return TRUE;
+        }
+        if(id==510) {
+            if(!slideshow::Open(h)) return TRUE;
+            id=IDOK;
+        }
         if(id==IDOK) {
             if(!self->Validate(h)) return TRUE;
-            bool prior=separate;
+            bool prior=separate,priorGif=enabled;
             auto previous=profiles;
-            separate=IsDlgButtonChecked(h,501)==BST_CHECKED;
-            profiles=self->draft;
-            if(!SavePreferences(h)) { separate=prior; profiles=std::move(previous); return TRUE; }
+            auto oldFile=file;
+            separate=self->display==Individual;
+            enabled=self->display==Span;
+            if(enabled) file=self->spanFile;
+            if(separate) profiles=self->draft;
+            if(!SavePreferences(h)) {
+                separate=prior; enabled=priorGif; file=std::move(oldFile);
+                profiles=std::move(previous); return TRUE;
+            }
             EndDialog(h,IDOK); return TRUE;
         }
         if(id==509 && code==BN_CLICKED) { Identify(h,self->screens); return TRUE; }
@@ -156,7 +209,6 @@ struct ScreenDialog {
             if(index>=0 && index<(int)ARRAYSIZE(periods)) c.minutes=periods[index];
         } else if(id==507 && code==BN_CLICKED) c.shuffle=IsDlgButtonChecked(h,507)==BST_CHECKED;
         else return FALSE;
-        CheckDlgButton(h,501,BST_CHECKED);
         self->ShowChoice(h);
         return TRUE;
     }
